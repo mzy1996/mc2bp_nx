@@ -21,6 +21,7 @@
  * Turning it back on means solving the menu layout first: the stage the menu
  * expects has to be found (HUD data says 1024x600, the Flash stage has been
  * seen at 1600x900) and the target given that size, or the menu drawn at 1:1.
+ */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
