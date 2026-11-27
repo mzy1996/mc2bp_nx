@@ -91,5 +91,5 @@ python3 tools/make_intro.py Intro.mp4 logo.mjpeg      # needs ffmpeg
 * Mesa (nouveau), libnx, devkitPro.
 * `stb_vorbis` and `stb_image` (public domain).
 
-*Modern Combat 2: Black Pegasus* and all of its assets are © Gameloft. This
-repository contains none of them; the port's own code is MIT.
+*Modern Combat 2: Black Pegasus* and all of its assets are (c) Gameloft. This
+repository contains none of them; the port's own code is MIT -- see [LICENSE](LICENSE).
