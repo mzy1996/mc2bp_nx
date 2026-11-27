@@ -16,10 +16,14 @@
  */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+
 #include <switch.h>
 
 #include "dcr_boost.h"
+#include "dcr_path.h"
 #include "gl_layer.h"
 #include "rt_window.h"
 #include "util.h"
@@ -58,7 +62,22 @@ static char s_err[96];
 
 const char *mc2_gl_error(void) { return s_err[0] ? s_err : "unknown"; }
 
+/* Mesa can cache what it compiled, so a level load does not re-run the GLSL
+ * compiler over a hundred shaders on a 1 GHz core. The program-binary route is
+ * out -- the driver reports no binary formats -- but Mesa own IR cache works
+ * from an environment variable read when the screen is set up, which is why
+ * this runs before the display is created. */
+static void set_shader_cache_dir(void) {
+  static char dir[192];
+  snprintf(dir, sizeof dir, "%s/mesa_cache", dcr_game_root());
+  mkdir(dir, 0777);
+  setenv("MESA_GLSL_CACHE_DISABLE", "0", 1);
+  setenv("MESA_GLSL_CACHE_DIR", dir, 1);
+  debugPrintf("[egl] Mesa shader cache: %s\n", dir);
+}
+
 int mc2_gl_init(void) {
+  set_shader_cache_dir();
   /* Before any context exists: what the engine's load-time binding saw. The
    * same three names are probed again below, once the context is current, so
    * the two lines together say whether Mesa's answers depend on it. */

@@ -341,6 +341,83 @@ static const TouchButton k_touch_buttons[] = {
 };
 #define NTOUCHBTN (sizeof k_touch_buttons / sizeof k_touch_buttons[0])
 
+/* ------------------------------------------------------------- gestures
+ * The weapon widget in the top-right corner is touched, not tapped: a short
+ * press reloads and a horizontal swipe switches weapon. So a button can need
+ * a touch that moves before it lifts, which is what these are for -- a swipe
+ * goes down at the icon, slides sideways over a few frames, and lifts at the
+ * end; a tap is the same thing with no travel.
+ *
+ * Coordinates are design space (1024x600), like k_touch_buttons. */
+typedef struct {
+  int id;        /* touch pointer id */
+  int active;
+  float x0, y0;  /* where the finger goes down */
+  float x1, y1;  /* where it lifts */
+  int frames;    /* how long the whole gesture takes */
+  int frame;
+} Gesture;
+
+#define NGESTURES 3
+static Gesture s_gest[NGESTURES];
+
+static void gesture_start(int slot, int id, float x0, float y0, float x1, float y1, int frames) {
+  if (slot < 0 || slot >= NGESTURES)
+    return;
+  Gesture *g = &s_gest[slot];
+  g->id = id;
+  g->x0 = x0 * hud_space_w() / 1024.0f;
+  g->y0 = y0 * hud_space_h() / 600.0f;
+  g->x1 = x1 * hud_space_w() / 1024.0f;
+  g->y1 = y1 * hud_space_h() / 600.0f;
+  g->frames = frames < 3 ? 3 : frames;
+  g->frame = 0;
+  g->active = 1;
+}
+
+/* One step of every running gesture; called once a frame from the poll. */
+static void gesture_tick(void) {
+  for (int i = 0; i < NGESTURES; i++) {
+    Gesture *g = &s_gest[i];
+    if (!g->active)
+      continue;
+    const float t = (float)g->frame / (float)g->frames;
+    const int x = (int)(g->x0 + (g->x1 - g->x0) * t);
+    const int y = (int)(g->y0 + (g->y1 - g->y0) * t);
+    if (g->frame == 0)
+      touch_send(g->id, x, y, 0);           /* down */
+    else if (g->frame < g->frames)
+      touch_send(g->id, x, y, 6);           /* move */
+    else {
+      touch_send(g->id, x, y, 3);           /* lift */
+      g->active = 0;
+      continue;
+    }
+    g->frame++;
+  }
+}
+
+/* The weapon widget in the top-right corner (measured at design 944, 22):
+ * a short press on the rifle icon reloads, and dragging the icon sideways
+ * switches weapon -- which is how the phone build does both, so the pad sends
+ * the same gestures instead of inventing key codes for them. */
+#define MC2_WEAPON_X 944.0f
+#define MC2_WEAPON_Y 22.0f
+#define MC2_WEAPON_SWIPE 60.0f
+
+static const struct {
+  u64 button;
+  int slot;
+  int id;
+  float dx;      /* how far the finger travels */
+  int frames;
+} k_weapon_gestures[] = {
+    {HidNpadButton_Y, 0, 18, 0.0f, 3},                    /* tap: reload */
+    {HidNpadButton_Left, 1, 19, -MC2_WEAPON_SWIPE, 6},    /* swipe: previous */
+    {HidNpadButton_Right, 2, 20, MC2_WEAPON_SWIPE, 6},    /* swipe: next */
+};
+#define NWEAPON (sizeof k_weapon_gestures / sizeof k_weapon_gestures[0])
+
 static void touch_button(int i, int down) {
   const TouchButton *b = &k_touch_buttons[i];
   int x = (int)(b->x * hud_space_w() / 1024.0f);
@@ -444,6 +521,15 @@ void mc2_input_poll(Mc2Engine *eng) {
                   (double)k_touch_buttons[i].y);
     }
   }
+  /* The weapon widget: press to reload, drag sideways to switch. */
+  for (unsigned i = 0; i < NWEAPON; i++) {
+    const u64 button = k_weapon_gestures[i].button;
+    if (((prev & button) != 0) || ((held & button) == 0))
+      continue;
+    gesture_start(k_weapon_gestures[i].slot, k_weapon_gestures[i].id, MC2_WEAPON_X,
+                  MC2_WEAPON_Y, MC2_WEAPON_X + k_weapon_gestures[i].dx, MC2_WEAPON_Y,
+                  k_weapon_gestures[i].frames);
+  }
   prev = held;
 
   deadzone(&sticks[0], &sticks[1]);
@@ -453,6 +539,7 @@ void mc2_input_poll(Mc2Engine *eng) {
   /* The left stick walks: as key codes on a build that implements key-down
    * (1.0.0), and as a finger on the on-screen thumbstick on one that stubs it
    * (1.0.5). Both are sent; each build uses the path it has. */
+  gesture_tick();
   virtual_stick(sticks[0], sticks[1]);
   look_touch(sticks[2], sticks[3]);
   touch_screen();

@@ -41,7 +41,60 @@ extern void glBindFramebuffer(GLenum, GLuint);
 extern void glGetShaderiv(unsigned, unsigned, int *);
 extern void glGetProgramiv(unsigned, unsigned, int *);
 extern void glGetIntegerv(unsigned, int *);
+/* The few GL constants and entry points the scale-up pass needs (the file has
+ * no GL headers on purpose: it only wraps names). */
+#define GL_FRAGMENT_SHADER 0x8B30u
+#define GL_VERTEX_SHADER   0x8B31u
+#define GL_COMPILE_STATUS  0x8B81u
+#define GL_LINK_STATUS     0x8B82u
+#define GL_ARRAY_BUFFER    0x8892u
+#define GL_STATIC_DRAW     0x88E4u
+#define GL_TEXTURE_2D      0x0DE1u
+#define GL_TEXTURE_MIN_FILTER 0x2801u
+#define GL_TEXTURE_MAG_FILTER 0x2800u
+#define GL_TEXTURE_WRAP_S  0x2802u
+#define GL_TEXTURE_WRAP_T  0x2803u
+#define GL_LINEAR          0x2601u
+#define GL_CLAMP_TO_EDGE   0x812Fu
+#define GL_RGBA            0x1908u
+#define GL_UNSIGNED_BYTE   0x1401u
+#define GL_COLOR_BUFFER_BIT 0x4000u
+#define GL_DEPTH_TEST      0x0B71u
+#define GL_SCISSOR_TEST    0x0C11u
+#define GL_BLEND           0x0BE2u
+#define GL_TEXTURE0        0x84C0u
+#define GL_TRIANGLE_STRIP  0x0005u
+#define GL_FLOAT           0x1406u
+#define GL_FALSE           0u
+
+extern void glDeleteShader(unsigned);
+extern void glBindBuffer(unsigned, unsigned);
+extern unsigned glCreateShader(unsigned);
 extern unsigned glCreateProgram(void);
+extern void glShaderSource(unsigned, int, const char *const *, const int *);
+extern void glCompileShader(unsigned);
+extern void glUseProgram(unsigned);
+extern int glGetAttribLocation(unsigned, const char *);
+extern void glGenBuffers(int, unsigned *);
+extern void glBufferData(unsigned, long, const void *, unsigned);
+extern void glVertexAttribPointer(unsigned, int, unsigned, unsigned char, int, const void *);
+extern void glEnableVertexAttribArray(unsigned);
+extern void glDrawArrays(unsigned, int, int);
+extern void glGenTextures(int, unsigned *);
+extern void glBindTexture(unsigned, unsigned);
+extern void glTexParameteri(unsigned, unsigned, int);
+extern void glTexImage2D(unsigned, int, int, int, int, int, unsigned, unsigned, const void *);
+extern void glGetProgramiv(unsigned, unsigned, int *);
+extern void glGetShaderiv(unsigned, unsigned, int *);
+extern void glTexSubImage2D(unsigned, int, int, int, int, int, unsigned, unsigned, const void *);
+extern void glCopyTexSubImage2D(unsigned, int, int, int, int, int, int, int);
+extern void glActiveTexture(unsigned);
+extern void glUniform1i(int, int);
+extern int glGetUniformLocation(unsigned, const char *);
+extern void glClearColor(float, float, float, float);
+extern void glClear(unsigned);
+extern void glDisable(unsigned);
+extern void glViewport(int, int, int, int);
 extern void glAttachShader(unsigned, unsigned);
 extern void glLinkProgram(unsigned);
 extern void glDeleteProgram(unsigned);
@@ -288,446 +341,61 @@ static void wrap_glCompressedTexImage2D(unsigned target, int level, unsigned ifm
 /* The frame that reaches the screen: the viewport in force when the buffer is
  * handed over. If the engine leaves a 1024-wide viewport set, the picture is
  * squeezed, which is what the occasional stretched frame looks like. */
-void port_gl_before_swap(void) {
-  static unsigned n;
-  n++;
-  if (n <= 6 || n % 600 == 0) {
-    debugPrintf("[gl] swap %u: viewport %d,%d %dx%d%s\n", n, s_vp[0], s_vp[1], s_vp[2], s_vp[3],
-                (s_vp[2] == g_mc2_screen_w && s_vp[3] == g_mc2_screen_h) ? "" : "  <- not the screen");
-  }
-}
+/* ------------------------------------------------------------- scale-up
+ * The engine lays everything out for a screen the size of its design space and
+ * scales to whatever it believes the surface is. Told 1280x720 it puts the
+ * crosshair at 1280/2 inside a 1024-wide design and the 1.25x scale pushes it
+ * to 800 -- 160 px right of centre -- and it renders the world into a
+ * 1024x720 offscreen target, which stretches the picture.
+ *
+ * So the game is told the design size (1024x600) and draws there, and this
+ * pass lifts that picture to the window: copy the design-sized corner of the
+ * framebuffer into a texture, then draw it over the whole window. Design and
+ * screen are then the same thing to the engine, which is the only situation it
+ * was written for (the PS Vita ran at 960x544, its design size). */
+static GLuint s_scale_prog, s_scale_tex, s_scale_vbo;
+static int s_scale_ready, s_scale_ok = -1;
+static int s_design_w = 1024, s_design_h = 600;
 
-/* ------------------------------------------------- default-framebuffer guard
- * The engine leaves a 1024x720 viewport set on the default framebuffer every
- * other frame (1024 is its HUD design width, 720 is our screen height), which
- * squeezes the picture: the crosshair ends up right of centre and the weapon
- * left of it, so aiming lines up with nothing. Render-to-texture passes keep
- * whatever viewport they asked for; only the screen gets forced to the window
- * size. glBindFramebuffer is tracked so the two cases can be told apart. */
-static void (*s_real_bindfb)(unsigned, unsigned);
-static unsigned s_vp_fixed;
+static const char *k_scale_vs =
+    "attribute vec2 a_pos;\n"
+    "varying vec2 v_uv;\n"
+    "void main() { v_uv = a_pos * 0.5 + 0.5; gl_Position = vec4(a_pos, 0.0, 1.0); }\n";
+static const char *k_scale_fs =
+    "precision mediump float;\n"
+    "varying vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "void main() { gl_FragColor = texture2D(u_tex, v_uv); }\n";
 
-static void wrap_glBindFramebuffer(unsigned target, unsigned fb) {
-  s_fbo = fb;
-  static unsigned logged;
-  if (fb != s_fbo && logged < 24) {
-    logged++;
-    debugPrintf("[gl] bind framebuffer %u (was %u)\n", fb, s_fbo);
-  }
-  if (s_real_bindfb)
-    s_real_bindfb(target, fb);
-}
-
-/* ------------------------------------------------------------ shader audit
- * The engine builds its GLSL from a config file (\x60glsl_config\x60) the data set
- * does not ship; one generated shader then has a syntax error and every
- * material that needs it falls back to the built-in magenta shader -- which is
- * exactly what the HUD draws with. So each source the engine hands over is
- * compiled a second time by the port, and the ones that fail are kept, with
- * the compiler\x27s own message in the log (it names the line). */
-static void (*s_real_shadersource)(unsigned, int, const char *const *, const int *);
-static void (*s_real_compileshader)(unsigned);
-static unsigned (*s_real_createshader)(unsigned);
-static void (*s_real_deleteshader)(unsigned);
-
-extern void glShaderSource(unsigned, int, const char *const *, const int *);
-extern void glCompileShader(unsigned);
-extern unsigned glCreateShader(unsigned);
-extern void glDeleteShader(unsigned);
-extern void glGetShaderInfoLog(unsigned, int, int *, char *);
-extern void glGetShaderiv(unsigned, unsigned, int *);
-extern void glGetProgramiv(unsigned, unsigned, int *);
-extern void glGetIntegerv(unsigned, int *);
-
-typedef struct {
-  unsigned sh;
-  unsigned type;
-  int fixed;
-  char *text;
-  size_t len;
-} ShaderRec;
-static ShaderRec s_shaders[96];
-static unsigned s_shader_dumped, s_shader_fails;
-
-static ShaderRec *slot_for(unsigned sh, int create) {
-  ShaderRec *free_slot = NULL;
-  for (unsigned i = 0; i < sizeof s_shaders / sizeof s_shaders[0]; i++) {
-    if (s_shaders[i].sh == sh && (sh || !create))
-      return &s_shaders[i];
-    if (!s_shaders[i].sh && !free_slot)
-      free_slot = &s_shaders[i];
-  }
-  if (!create)
-    return NULL;
-  if (!free_slot) {
-    /* Full: take the first slot back, its source is not needed any more. */
-    free_slot = &s_shaders[0];
-    free(free_slot->text);
-    free_slot->text = NULL;
-    free_slot->len = 0;
-  }
-  free_slot->sh = sh;
-  return free_slot;
-}
-
-static unsigned wrap_glCreateShader(unsigned type) {
-  unsigned sh = s_real_createshader ? s_real_createshader(type) : glCreateShader(type);
-  ShaderRec *r = slot_for(sh, 1);
-  if (r) {
-    r->type = type;
-    free(r->text);
-    r->text = NULL;
-    r->len = 0;
+static GLuint scale_shader(GLenum type, const char *src) {
+  GLuint sh = glCreateShader(type);
+  glShaderSource(sh, 1, &src, NULL);
+  glCompileShader(sh);
+  int ok = 0;
+  glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+  if (!ok) {
+    glDeleteShader(sh);
+    return 0;
   }
   return sh;
 }
 
-static void wrap_glDeleteShader(unsigned sh) {
-  ShaderRec *r = slot_for(sh, 0);
-  if (r) {
-    free(r->text);
-    r->text = NULL;
-    r->len = 0;
-    r->sh = 0;
-  }
-  if (s_real_deleteshader)
-    s_real_deleteshader(sh);
-}
-
-/* The engine generates its GLSL with a stray ] after some preprocessor lines
- * -- "#endif]" on line 16 of every 3D-texture/skinned shader -- and Mesa
- * rejects the whole shader for it, so the material falls back to the built-in
- * magenta shader (which is what the HUD draws with). The bracket is dropped
- * here, before the text reaches the driver. ASCII codes only: 35 is hash,
- * 93 is right bracket, 10 is newline. */
-static int sanitize_shader(char *s) {
-  int fixed = 0;
-  for (char *line = s; *line;) {
-    char *nl = strchr(line, 10);
-    char *stop = nl ? nl : line + strlen(line);
-    char *p = line;
-    while (p < stop && (*p == 32 || *p == 9))
-      p++;
-    if (p < stop && *p == 35) {
-      char *q = stop;
-      while (q > line && (q[-1] == 32 || q[-1] == 9 || q[-1] == 13))
-        q--;
-      if (q > line && q[-1] == 93) {
-        memmove(q - 1, q, strlen(q) + 1);
-        fixed++;
-        stop--;
-        nl = stop;
-      }
-    }
-    if (!nl)
-      break;
-    line = nl + 1;
-  }
-  return fixed;
-}
-
-static void wrap_glShaderSource(unsigned sh, int count, const char *const *str, const int *len) {
-  char *buf = NULL;
-  size_t total = 0;
-  for (int i = 0; i < count; i++)
-    total += len && len[i] >= 0 ? (size_t)len[i] : strlen(str[i]);
-  ShaderRec *r = slot_for(sh, 1);
-  if (r) {
-    buf = malloc(total + 1);
-    if (buf) {
-      size_t at = 0;
-      for (int i = 0; i < count; i++) {
-        size_t n = len && len[i] >= 0 ? (size_t)len[i] : strlen(str[i]);
-        memcpy(buf + at, str[i], n);
-        at += n;
-      }
-      buf[at] = 0;
-      r->fixed = sanitize_shader(buf);
-      free(r->text);
-      r->text = buf;
-      r->len = strlen(buf);
-    }
-  }
-  if (s_real_shadersource) {
-    if (r && r->text) {
-      const char *fixed = r->text;
-      s_real_shadersource(sh, 1, &fixed, NULL);
-    } else {
-      s_real_shadersource(sh, count, str, len);
-    }
-  }
-}
-
-static void wrap_glCompileShader(unsigned sh) {
-  if (s_real_compileshader)
-    s_real_compileshader(sh);
-}
-
-static void (*s_real_shaderiv)(unsigned, unsigned, int *);
-
-/* ---------------------------------------------------------- program cache
- * Loading a level compiles over a hundred GLSL programs, and Mesa\x27s compiler
- * on a 1 GHz A53 takes tens of milliseconds each: ten to seventeen seconds of
- * stutter the log shows as single frames of that length. So each linked
- * program is written to shader_cache/<hash>.bin and, the next time the same
- * sources are linked, handed to glProgramBinary instead -- no compilation at
- * all. The hash is over the shader sources, which is what decides the program.
- *
- * A binary from another driver version is refused by GL, and then the real
- * link runs and the cache is rewritten: correctness never depends on the file. */
-static unsigned (*s_real_createprogram)(void);
-static void (*s_real_attachshader)(unsigned, unsigned);
-static void (*s_real_linkprogram)(unsigned);
-static void (*s_real_deleteprogram)(unsigned);
-static void (*s_real_getprogrambinary)(unsigned, int, int *, unsigned *, void *);
-static void (*s_real_programbinary)(unsigned, unsigned, const void *, int);
-
-typedef struct {
-  unsigned prog;
-  unsigned hash;
-} ProgRec;
-static ProgRec s_progs[64];
-static unsigned s_cached_programs, s_binfmt_logged;
-
-static unsigned fnv1a(unsigned h, const void *data, size_t n) {
-  const unsigned char *p = (const unsigned char *)data;
-  for (size_t i = 0; i < n; i++)
-    h = (h ^ p[i]) * 16777619u;
-  return h;
-}
-
-static ProgRec *prog_slot(unsigned prog, int create) {
-  ProgRec *free_slot = NULL;
-  for (unsigned i = 0; i < sizeof s_progs / sizeof s_progs[0]; i++) {
-    if (s_progs[i].prog == prog && (prog || !create))
-      return &s_progs[i];
-    if (!s_progs[i].prog && !free_slot)
-      free_slot = &s_progs[i];
-  }
-  if (!create)
-    return NULL;
-  if (!free_slot) {
-    free_slot = &s_progs[0];
-  }
-  free_slot->prog = prog;
-  free_slot->hash = 2166136261u;
-  return free_slot;
-}
-
-static unsigned wrap_glCreateProgram(void) {
-  unsigned prog = s_real_createprogram ? s_real_createprogram() : 0;
-  if (prog)
-    prog_slot(prog, 1);
-  return prog;
-}
-
-static void wrap_glAttachShader(unsigned prog, unsigned sh) {
-  ProgRec *r = prog_slot(prog, 1);
-  ShaderRec *s = slot_for(sh, 0);
-  if (r && s && s->text)
-    r->hash = fnv1a(r->hash, s->text, s->len);
-  if (s_real_attachshader)
-    s_real_attachshader(prog, sh);
-}
-
-static void wrap_glDeleteProgram(unsigned prog) {
-  ProgRec *r = prog_slot(prog, 0);
-  if (r) {
-    r->prog = 0;
-    r->hash = 0;
-  }
-  if (s_real_deleteprogram)
-    s_real_deleteprogram(prog);
-}
-
-static int link_ok(unsigned prog) {
+static void scale_init(void) {
+  s_scale_ready = 1;
+  /* The upscale pass came out black on hardware: off until that is understood.
+   * The design-size render and this pass are still here, just not used. */
+  if (s_scale_ok <= 0)
+    return;
+  GLuint vs = scale_shader(GL_VERTEX_SHADER, k_scale_vs);
+  GLuint fs = scale_shader(GL_FRAGMENT_SHADER, k_scale_fs);
+  if (!vs || !fs)
+    return;
+  s_scale_prog = glCreateProgram();
+  glAttachShader(s_scale_prog, vs);
+  glAttachShader(s_scale_prog, fs);
+  glLinkProgram(s_scale_prog);
   int ok = 0;
-  glGetProgramiv(prog, 0x8B82 /* GL_LINK_STATUS */, &ok);
-  return ok;
-}
-
-/* The cache lives in one folder; it is made on the first save. */
-static void ensure_cache_dir(void) {
-  static int done;
-  if (done)
+  glGetProgramiv(s_scale_prog, GL_LINK_STATUS, &ok);
+  if (!ok)
     return;
-  done = 1;
-  char dir[160];
-  snprintf(dir, sizeof dir, "%s/shader_cache", dcr_game_root());
-  mkdir(dir, 0777);
-}
-
-static void wrap_glLinkProgram(unsigned prog) {
-  ProgRec *r = prog_slot(prog, 1);
-  static unsigned linked;
-  linked++;
-  if (linked <= 3 || (linked % 50) == 0)
-    debugPrintf("[gl] link #%u (hash %08x)\n", linked, prog_slot(prog, 0) ? prog_slot(prog, 0)->hash : 0);
-  const unsigned hash = r ? r->hash : 0;
-  char path[160];
-  snprintf(path, sizeof path, "%s/shader_cache/%08x.bin", dcr_game_root(), hash);
-
-  /* A cached binary first; a refused one just falls through to a real link. */
-  if (hash) {
-    FILE *f = fopen(path, "rb");
-    if (f) {
-      unsigned format = 0;
-      int size = 0;
-      if (fread(&format, sizeof format, 1, f) == 1 &&
-          fread(&size, sizeof size, 1, f) == 1 && size > 0 && size < (1 << 24)) {
-        void *data = malloc((size_t)size);
-        if (data && fread(data, 1, (size_t)size, f) == (size_t)size) {
-          glProgramBinary(prog, format, data, size);
-          if (link_ok(prog)) {
-            free(data);
-            fclose(f);
-            static unsigned hits;
-            if (hits++ < 8)
-              debugPrintf("[gl] program %08x from cache\n", hash);
-            return;
-          }
-        }
-        free(data);
-      }
-      fclose(f);
-    }
-  }
-
-  if (s_real_linkprogram)
-    s_real_linkprogram(prog);
-  if (!hash || !link_ok(prog))
-    return;
-
-  int formats = 0, size = 0;
-  glGetIntegerv(0x87FE /* GL_NUM_PROGRAM_BINARY_FORMATS */, &formats);
-  if (formats <= 0)
-    return;
-  glGetProgramBinary(prog, formats, &size, NULL, NULL);
-  if (size <= 0 || size >= (1 << 24))
-    return;
-  unsigned format = 0;
-  void *data = malloc((size_t)size);
-  if (!data)
-    return;
-  glGetProgramBinary(prog, size, &size, &format, data);
-  ensure_cache_dir();
-  FILE *f = fopen(path, "wb");
-  if (f) {
-    fwrite(&format, sizeof format, 1, f);
-    fwrite(&size, sizeof size, 1, f);
-    fwrite(data, 1, (size_t)size, f);
-    fclose(f);
-  }
-  free(data);
-}
-
-uintptr_t port_gl_wrap(const char *name, uintptr_t real) {
-  if (!name)
-    return 0;
-  /* The engine unbinds with the OES name; the backend may not have it, so
-   * fall back to the core function the alias table would have used. */
-  if (!strcmp(name, "glBindFramebuffer") || !strcmp(name, "glBindFramebufferOES")) {
-    uintptr_t fn = real ? real : (uintptr_t)glBindFramebuffer;
-    if (!fn)
-      return 0;
-    s_real_bindfb = (void (*)(unsigned, unsigned))fn;
-    return (uintptr_t)wrap_glBindFramebuffer;
-  }
-  if (!strcmp(name, "glCreateShader")) {
-    uintptr_t fn = real ? real : (uintptr_t)glCreateShader;
-    if (!fn)
-      return 0;
-    s_real_createshader = (unsigned (*)(unsigned))fn;
-    return (uintptr_t)wrap_glCreateShader;
-  }
-  if (!strcmp(name, "glDeleteShader")) {
-    uintptr_t fn = real ? real : (uintptr_t)glDeleteShader;
-    if (!fn)
-      return 0;
-    s_real_deleteshader = (void (*)(unsigned))fn;
-    return (uintptr_t)wrap_glDeleteShader;
-  }
-  if (real && !strcmp(name, "glShaderSource")) {
-    s_real_shadersource = (void (*)(unsigned, int, const char *const *, const int *))real;
-    return (uintptr_t)wrap_glShaderSource;
-  }
-  if (!strcmp(name, "glCreateProgram") || !strcmp(name, "glAttachShader") ||
-      !strcmp(name, "glLinkProgram") || !strcmp(name, "glDeleteProgram") ||
-      !strcmp(name, "glGetProgramBinary") || !strcmp(name, "glProgramBinary")) {
-    uintptr_t fn = real;
-    if (!fn) {
-      if (!strcmp(name, "glCreateProgram")) fn = (uintptr_t)glCreateProgram;
-      else if (!strcmp(name, "glAttachShader")) fn = (uintptr_t)glAttachShader;
-      else if (!strcmp(name, "glLinkProgram")) fn = (uintptr_t)glLinkProgram;
-      else if (!strcmp(name, "glDeleteProgram")) fn = (uintptr_t)glDeleteProgram;
-      else if (!strcmp(name, "glGetProgramBinary")) fn = (uintptr_t)glGetProgramBinary;
-      else fn = (uintptr_t)glProgramBinary;
-    }
-    if (!fn)
-      return 0;
-    if (!strcmp(name, "glCreateProgram")) {
-      s_real_createprogram = (unsigned (*)(void))fn;
-      return (uintptr_t)wrap_glCreateProgram;
-    }
-    if (!strcmp(name, "glAttachShader")) {
-      s_real_attachshader = (void (*)(unsigned, unsigned))fn;
-      return (uintptr_t)wrap_glAttachShader;
-    }
-    if (!strcmp(name, "glLinkProgram")) {
-      s_real_linkprogram = (void (*)(unsigned))fn;
-      return (uintptr_t)wrap_glLinkProgram;
-    }
-    if (!strcmp(name, "glDeleteProgram")) {
-      s_real_deleteprogram = (void (*)(unsigned))fn;
-      return (uintptr_t)wrap_glDeleteProgram;
-    }
-    if (!strcmp(name, "glGetProgramBinary")) {
-      s_real_getprogrambinary = (void (*)(unsigned, int, int *, unsigned *, void *))fn;
-      return (uintptr_t)fn;
-    }
-    s_real_programbinary = (void (*)(unsigned, unsigned, const void *, int))fn;
-    return (uintptr_t)fn;
-  }
-  if (real && !strcmp(name, "glCompileShader")) {
-    s_real_compileshader = (void (*)(unsigned))real;
-    return (uintptr_t)wrap_glCompileShader;
-  }
-  if (real && !strcmp(name, "glViewport")) {
-    s_real_viewport = (void (*)(int, int, int, int))real;
-    return (uintptr_t)wrap_glViewport;
-  }
-  if (real && !strcmp(name, "glTexImage2D")) {
-    s_real_teximage2d =
-        (void (*)(unsigned, int, int, int, int, int, unsigned, unsigned, const void *))real;
-    return (uintptr_t)wrap_glTexImage2D;
-  }
-  if (real && !strcmp(name, "glCompressedTexImage2D")) {
-    s_real_cteximage2d = (void (*)(unsigned, int, unsigned, int, int, int, int, const void *))real;
-    return (uintptr_t)wrap_glCompressedTexImage2D;
-  }
-  if (real)
-    return 0;
-  for (unsigned i = 0; i < sizeof k_aliases / sizeof k_aliases[0]; i++)
-    if (!strcmp(name, k_aliases[i].name)) {
-      debugPrintf("[gl] %s -> core\n", name);
-      return k_aliases[i].fn;
-    }
-  if (name[0] == 'g' && name[1] == 'l') {
-    int es1 = 0;
-    for (unsigned i = 0; i < sizeof k_es1_only / sizeof k_es1_only[0]; i++)
-      if (!strcmp(name, k_es1_only[i])) {
-        es1 = 1;
-        if (!g_es1_seen[i]) {
-          g_es1_seen[i] = 1;
-          debugPrintf("[gl] %s is GLES 1 only and the context is ES 2: stubbed "
-                      "(the engine took its old-device path)\n",
-                      name);
-        }
-        break;
-      }
-    if (!es1 && note_unknown(name))
-      debugPrintf("[gl] %s is not in the GL backend: stubbed\n", name);
-    return (uintptr_t)es1_stub;
-  }
-  return 0;
 }

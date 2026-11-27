@@ -8,7 +8,7 @@
 #---------------------------------------------------------------------------------
 TARGET               := mc2bp_nx
 PORT_NPDM_PROGRAM_ID := 0x01000000000010D2
-PORT_NPDM_VERSION    := 0.0.30
+PORT_NPDM_VERSION    := 0.0.34
 # The engine's own stack use on the PS Vita port was 9 MB; here it runs on the
 # main thread, whose stack the NPDM makes 10 MB.
 PORT_NPDM_MAIN_STACK := 0xA00000

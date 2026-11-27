@@ -302,14 +302,14 @@ void port_run(void) {
   debugPrintf("[mc2] nativeGetInfo done\n");
   debugPrintf("[mc2] texture profile %d, %dx%d\n", g_mc2_cfg.profile, g_mc2_screen_w,
               g_mc2_screen_h);
-  renderer_init(g_jni_env, renderer_cls, g_mc2_cfg.profile, g_mc2_screen_w, g_mc2_screen_h,
+  renderer_init(g_jni_env, renderer_cls, g_mc2_cfg.profile, g_mc2_hud_w, g_mc2_hud_h,
                 jni_str("1.0.0"));
   debugPrintf("[mc2] renderer nativeInit done (%dx%d)\n", g_mc2_screen_w, g_mc2_screen_h);
   media_init(g_jni_env, media_cls, 0);
   debugPrintf("[mc2] media nativeInit done\n");
   engine_init(g_jni_env, game_cls);
   debugPrintf("[mc2] engine nativeInit done\n");
-  f_resize(g_jni_env, renderer_cls, g_mc2_screen_w, g_mc2_screen_h);
+  f_resize(g_jni_env, renderer_cls, g_mc2_hud_w, g_mc2_hud_h);
   f_resume(g_jni_env, view_cls);
   debugPrintf("[mc2] resumed, frame loop\n");
 
