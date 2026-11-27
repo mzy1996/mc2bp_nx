@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <switch.h>
 
 #include "dcr_boost.h"
@@ -31,6 +32,8 @@
 #include "port_config.h"
 #include "rt_applet.h"
 #include "rt_boot.h"
+#include "rt_apkfind.h"
+#include "rt_pad.h"
 #include "rt_cfg.h"
 #include "rt_window.h"
 #include "so_util.h"
@@ -61,10 +64,29 @@ const char *port_apk_help(void) {
          "(2d/3d.pak and .header, Constants.bin, Res.array, audio/, menus/, intro/).";
 }
 
-/* The one layout the two supported builds use. */
-static const char *const k_data_dirs[] = {
-    "gameloft/games/GloftBPHP/data",
+/* The builds this port runs, keyed by the Java namespace each exports.
+ * 1.0.0 and 1.0.5 share GAND.GloftBPHP.ML; 1.2.7 is ANMP.GloftBPHM.ML and has
+ * its own data folder. Which one is present is decided from the library, so
+ * one NRO serves every build and the data folders can sit side by side. */
+typedef struct {
+  const char *pfx;   /* symbol prefix, trailing underscore included */
+  const char *pkg;   /* Java package, slashes, no trailing slash */
+  const char *data;  /* data folder under the game root */
+  const char *label;
+} Mc2Build;
+
+static const Mc2Build k_builds[] = {
+    {"Java_com_gameloft_android_GAND_GloftBPHP_ML_",
+     "com/gameloft/android/GAND/GloftBPHP/ML", "gameloft/games/GloftBPHP/data",
+     "1.0.0 / 1.0.5"},
+    {"Java_com_gameloft_android_ANMP_GloftBPHM_ML_",
+     "com/gameloft/android/ANMP/GloftBPHM/ML",
+     "Android/data/com.gameloft.android.ANMP.GloftBPHM.ML/files", "1.2.7"},
 };
+#define NBUILDS (sizeof k_builds / sizeof k_builds[0])
+static const Mc2Build *s_build;
+/* What the engine is told its external files directory is (mc2_jni.c). */
+const char *g_mc2_sd_path = "/sdcard/gameloft/games/GloftBPHP/";
 
 const char *g_mc2_data_dir;
 int g_mc2_screen_w = 1280, g_mc2_screen_h = 720;
@@ -77,19 +99,235 @@ static int has_file(const char *dir, const char *name) {
 
 /* The data folder the engine reads: checked once before the library loads, so
  * a missing or misplaced copy is a named error instead of a crash later. */
+static int dir_complete(const char *dir) {
+  /* The store layout puts the game data straight in the files folder; the
+   * older one has a data/ below it. Both are accepted. */
+  return (has_file(dir, "Constants.bin") && has_file(dir, "3d.pak") && has_file(dir, "2d.pak")) ||
+         (has_file(dir, "data/Constants.bin") && has_file(dir, "data/3d.pak") &&
+          has_file(dir, "data/2d.pak"));
+}
+
 static void pick_data_dir(void) {
-  const char *dir = k_data_dirs[0];
-  if (has_file(dir, "Constants.bin") && has_file(dir, "3d.pak") && has_file(dir, "2d.pak")) {
-    g_mc2_data_dir = dir;
+  /* The folder of the library that was found, then any other that is complete:
+   * a 1.0.5 library with only 1.2.7 data still boots, and says which it used. */
+  if (s_build && dir_complete(s_build->data))
+    g_mc2_data_dir = s_build->data;
+  /* The store build's data is also accepted where the older releases kept it,
+   * so a folder copied from an APK's assets works either way. */
+  if (!g_mc2_data_dir && s_build && s_build == &k_builds[1] && dir_complete("gameloft/games/GloftBPHM/data"))
+    g_mc2_data_dir = "gameloft/games/GloftBPHM/data";
+  for (unsigned i = 0; i < NBUILDS && !g_mc2_data_dir; i++)
+    if (dir_complete(k_builds[i].data))
+      g_mc2_data_dir = k_builds[i].data;
+  if (g_mc2_data_dir) {
     debugPrintf("[mc2] data: %s\n", g_mc2_data_dir);
     return;
   }
-  fatal_error("The game's data is missing or incomplete in\n  %s/%s/\n"
-              "(it needs at least Constants.bin, 2d.pak and 3d.pak).\n\n%s",
-              dcr_game_root(), dir, port_apk_help());
+  fatal_error("The game's data is missing or incomplete. It needs at least\n"
+              "Constants.bin, 2d.pak and 3d.pak in one of:\n"
+              "  %s/%s/\n  %s/%s/\n\n%s",
+              dcr_game_root(), k_builds[0].data, dcr_game_root(), k_builds[1].data,
+              port_apk_help());
+}
+
+/* ==================================================== build chooser (boot)
+ * The forwarder starts this program directly, so this is the only place that
+ * runs on every launch -- the launcher NRO is not in the path. The runtime
+ * has already opened a text console by now (log_console_open) and it stays up
+ * until the renderer takes the window, so the query can be drawn here.
+ *
+ * Several APKs in the game folder: ask which one to run, and record it in
+ * build.txt so the next launch starts from the same answer without asking
+ * again (holding L on the query clears it).
+ */
+#define MC2_LIB_ENTRY "lib/armeabi-v7a/libsandstorm2.so"
+#define MC2_MAX_APKS 8
+
+typedef struct {
+  char name[256];
+  unsigned long lib;
+  const char *build;
+} Mc2Apk;
+
+static int mc2_lib_probe(const RtZipEntry *e, void *ctx) {
+  if (!strcmp(e->name, MC2_LIB_ENTRY)) {
+    *(unsigned long *)ctx = e->size;
+    return 1;
+  }
+  return 0;
+}
+
+static const char *mc2_build_of(unsigned long lib) {
+  if (lib == MC2_LIB_SIZE_100)
+    return "1.0.0";
+  if (lib == MC2_LIB_SIZE_105)
+    return "1.0.5";
+  if (lib == MC2_LIB_SIZE_127)
+    return "1.1.5";
+  return "unknown";
+}
+
+static int mc2_scan_apks(Mc2Apk *out, int cap) {
+  DIR *d = opendir(dcr_game_root());
+  if (!d)
+    return 0;
+  int n = 0;
+  struct dirent *e;
+  while ((e = readdir(d)) && n < cap) {
+    size_t len = strlen(e->d_name);
+    if (len < 5 || strcasecmp(e->d_name + len - 4, ".apk"))
+      continue;
+    char path[DCR_PATH_MAX];
+    snprintf(path, sizeof path, "%s/%s", dcr_game_root(), e->d_name);
+    unsigned long lib = 0;
+    if (rt_zip_walk_path(path, mc2_lib_probe, &lib) != 0 || !lib)
+      continue;
+    snprintf(out[n].name, sizeof out[n].name, "%s", e->d_name);
+    out[n].lib = lib;
+    out[n].build = mc2_build_of(lib);
+    n++;
+  }
+  closedir(d);
+  return n;
+}
+
+static void mc2_save_choice(const char *name) {
+  char path[DCR_PATH_MAX];
+  snprintf(path, sizeof path, "%s/build.txt", dcr_game_root());
+  FILE *f = fopen(path, "wb");
+  if (!f)
+    return;
+  fprintf(f, "%s\n", name);
+  fclose(f);
+}
+
+/* 1 when build.txt named a file that exists: it is the one to run. */
+static int mc2_apply_choice(void) {
+  char path[DCR_PATH_MAX];
+  snprintf(path, sizeof path, "%s/build.txt", dcr_game_root());
+  FILE *f = fopen(path, "rb");
+  if (!f)
+    return 0;
+  char name[256];
+  int ok = fgets(name, sizeof name, f) != NULL;
+  fclose(f);
+  if (!ok)
+    return 0;
+  name[strcspn(name, "\r\n")] = 0;
+  if (!name[0])
+    return 0;
+  char full[DCR_PATH_MAX];
+  snprintf(full, sizeof full, "%s/%s", dcr_game_root(), name);
+  if (rt_file_size(full) <= 0) {
+    debugPrintf("[mc2] build.txt names %s, which is not there: asking again\n", name);
+    return 0;
+  }
+  dcr_set_apk_path(full);
+  debugPrintf("[mc2] the recorded build: %s\n", name);
+  return 1;
+}
+
+/* The query itself: D-pad to move, A to run, + to quit. Text, English. */
+static int mc2_choose(const Mc2Apk *apks, int n, int sel) {
+  static PadState pad;
+  static int ready;
+  if (!ready) {
+    rt_pad_setup(8, 1);
+    u64 mask = BITL(HidNpadIdType_Handheld);
+    for (int i = 0; i < 8; i++)
+      mask |= BITL((u32)i);
+    padInitializeWithMask(&pad, mask);
+    ready = 1;
+  }
+  printf("\x1b[2J\x1b[1;1H");
+  printf("Modern Combat 2 -- choose the build to run\n\n");
+  for (int i = 0; i < n; i++)
+    printf("   %s %-7s  %s\n", i == sel ? ">" : " ", apks[i].build, apks[i].name);
+  printf("\n   D-Pad: select    A: run    +: quit    L: forget this choice\n");
+  consoleUpdate(NULL);
+  for (;;) {
+    padUpdate(&pad);
+    u64 down = padGetButtonsDown(&pad);
+    if (down & HidNpadButton_Plus)
+      return -1;
+    if (down & HidNpadButton_A)
+      return sel;
+    if (down & HidNpadButton_L)
+      return -2;
+    if (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
+      sel = (sel + 1) % n;
+      return -3 - sel; /* redraw: encode the new selection */
+    }
+    if (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
+      sel = (sel + n - 1) % n;
+      return -3 - sel;
+    }
+    svcSleepThread(16000000ULL);
+  }
+}
+
+/* Called by the runtime right after it found the APKs: this decides which one
+ * the engine loads, before anything is extracted from it. */
+int port_after_apk_find(void) {
+  static Mc2Apk apks[MC2_MAX_APKS];
+  int n = mc2_scan_apks(apks, MC2_MAX_APKS);
+
+  if (n <= 1) {
+    if (n == 1)
+      mc2_save_choice(apks[0].name); /* keep build.txt true when only one is left */
+    return 0;
+  }
+  if (mc2_apply_choice())
+    return 0; /* a previous answer stands: no query */
+
+  int sel = 0;
+  for (;;) {
+    int r = mc2_choose(apks, n, sel);
+    if (r == -2) { /* forget: ask again next launch, run the first one now */
+      char path[DCR_PATH_MAX];
+      snprintf(path, sizeof path, "%s/build.txt", dcr_game_root());
+      remove(path);
+      dcr_set_apk_path(NULL); /* the runtime re-finds on the next call */
+      printf("\n   Choice forgotten.\n");
+      consoleUpdate(NULL);
+      svcSleepThread(800000000ULL);
+      return 1; /* ask the runtime to look again, which picks the first */
+    }
+    if (r == -1) {
+      printf("\n   Quitting.\n");
+      consoleUpdate(NULL);
+      svcSleepThread(600000000ULL);
+      extern u32 __nx_applet_exit_mode;
+      __nx_applet_exit_mode = 1;
+      exit(0);
+    }
+    if (r >= 0) {
+      mc2_save_choice(apks[r].name);
+      char full[DCR_PATH_MAX];
+      snprintf(full, sizeof full, "%s/%s", dcr_game_root(), apks[r].name);
+      dcr_set_apk_path(full);
+      debugPrintf("[mc2] chosen at boot: %s (%s)\n", apks[r].name, apks[r].build);
+      printf("\n   Starting %s (%s)\n", apks[r].name, apks[r].build);
+      consoleUpdate(NULL);
+      svcSleepThread(600000000ULL);
+      return 0;
+    }
+    sel = -3 - r; /* redraw with the new selection */
+  }
 }
 
 int port_load(const char *apk) {
+  /* Whatever library an earlier run took out of a different APK goes first:
+   * the setup below extracts the chosen APK's own copy, and a stale one would
+   * be what gets loaded. */
+  {
+    char lib[DCR_PATH_MAX];
+    rt_root_path(lib, sizeof lib, MC2_LIB);
+    if (rt_file_size(lib) > 0) {
+      remove(lib);
+      debugPrintf("[mc2] removed the library from the previous run\n");
+    }
+  }
   dcr_setup_from_apk(apk);
 
   char path[DCR_PATH_MAX];
@@ -120,12 +358,23 @@ typedef void (*fn_init6)(void *, void *, int, int, int, void *);
 typedef void (*fn_info)(void *, void *, void *, void *, void *, void *);
 
 static fn_void f_render, f_resume, f_pause, f_done, f_key_down, f_key_up;
+
+/* The store (DRM) generation of the engine takes the standard Android
+ * GLSurfaceView lifecycle instead of GameRenderer.nativeRender: one call to
+ * bring the surface up, one per frame to draw. Which model the loaded library
+ * wants is decided by the symbols it exports (port_run). */
+static int s_lifecycle;
+static fn_void f_on_create, f_on_resume, f_on_pause, f_on_stop, f_on_destroy;
+static fn_void f_surface_created, f_surface_changed;
+static fn_void f_draw_frame;
+static fn_void f_context_create, f_context_destroy;
 static fn_int2 f_resize;
 
 /* The engine's Java namespace: both supported builds export Game_nativeInit
  * under it, and finding it is also the check that this is a Modern Combat 2
  * engine library at all. */
 static const char *s_pfx = MC2_PFX;
+static const char *s_pkg = "com/gameloft/android/GAND/GloftBPHP/ML";
 
 static char s_name[192];
 
@@ -135,12 +384,20 @@ static void *lookup(const char *prefix, const char *name) {
 }
 
 static void detect_prefix(void) {
-  if (lookup(MC2_PFX, "Game_nativeInit")) {
-    debugPrintf("[mc2] engine namespace %s\n", MC2_PFX);
-    return;
+  for (unsigned i = 0; i < NBUILDS; i++) {
+    if (lookup(k_builds[i].pfx, "Game_nativeInit")) {
+      s_build = &k_builds[i];
+      s_pfx = k_builds[i].pfx;
+      s_pkg = k_builds[i].pkg;
+      g_mc2_sd_path = i == 0 ? "/sdcard/gameloft/games/GloftBPHP/"
+                             : "/sdcard/Android/data/com.gameloft.android.ANMP.GloftBPHM.ML/files/";
+      debugPrintf("[mc2] engine namespace %s (%s)\n", s_pfx, k_builds[i].label);
+      return;
+    }
   }
-  fatal_error("%s has no Game_nativeInit under " MC2_PFX ":\n"
-              "this is not a Modern Combat 2 1.0.0 / 1.0.5 engine build.",
+  fatal_error("%s has no Game_nativeInit under either namespace this port knows:\n"
+              "  GloftBPHP (1.0.0 / 1.0.5)\n  GloftBPHM (1.2.7)\n"
+              "It is not a Modern Combat 2 build this port can run.",
               MC2_LIB);
 }
 
@@ -217,6 +474,13 @@ static void resolve_engine_globals(void) {
 static Mc2Engine g_eng;
 /* The four classes the engine's natives belong to (see port_run). */
 static JObj *g_game_cls, *g_renderer_cls, *g_view_cls, *g_media_cls;
+/* A JNI class under the package the detected build uses. */
+static JClass *jni_class_path(const char *pkg, const char *cls) {
+  char name[192];
+  snprintf(name, sizeof name, "%s/%s", pkg, cls);
+  return jni_class(name);
+}
+
 static int g_ready_logged;
 
 void port_run(void) {
@@ -225,10 +489,10 @@ void port_run(void) {
   /* The classes the natives belong to, as real JNI class objects: the engine
    * never calls FindClass (its library holds no class-name strings), so the
    * jclass handed to each native is what it caches method ids from. */
-  g_game_cls = jni_class("com/gameloft/android/GAND/GloftBPHP/ML/Game")->obj;
-  g_renderer_cls = jni_class("com/gameloft/android/GAND/GloftBPHP/ML/GameRenderer")->obj;
-  g_view_cls = jni_class("com/gameloft/android/GAND/GloftBPHP/ML/GameGLSurfaceView")->obj;
-  g_media_cls = jni_class("com/gameloft/android/GAND/GloftBPHP/ML/GLMediaPlayer")->obj;
+  g_game_cls = jni_class_path(s_pkg, "Game")->obj;
+  g_renderer_cls = jni_class_path(s_pkg, "GameRenderer")->obj;
+  g_view_cls = jni_class_path(s_pkg, "GameGLSurfaceView")->obj;
+  g_media_cls = jni_class_path(s_pkg, "GLMediaPlayer")->obj;
   if (!g_game_cls || !g_renderer_cls || !g_view_cls || !g_media_cls)
     fatal_error("The JNI classes for this game could not be created.");
   debugPrintf("[mc2] JNI classes ready\n");
@@ -283,6 +547,18 @@ void port_run(void) {
   /* The profile the Vita port used is the Xperia Play's (Adreno: ATC textures,
    * GLES 2), the profile the Xperia Play data set was built for. */
   fn_info get_info = (fn_info)need("Game_nativeGetInfo");
+  f_key_down = (fn_void)try("Game_nativeOnKeyDown");
+  f_key_up = (fn_void)try("Game_nativeOnKeyUp");
+
+  /* Two generations of the engine, told apart by what they export:
+   *   1.0.0 / 1.0.5             GameRenderer.nativeRender every frame
+   *   the store (DRM) build       GLSurfaceView lifecycle + nativeOnDrawFrame
+   * The rest of the boot differs accordingly. */
+  s_lifecycle = lookup(s_pfx, "GameRenderer_nativeRender") == NULL &&
+                lookup(s_pfx, "GameRenderer_nativeOnDrawFrame") != NULL;
+  debugPrintf("[mc2] engine model: %s\n", s_lifecycle ? "lifecycle (store build)" : "nativeRender");
+
+  if (!s_lifecycle) {
   fn_init6 renderer_init = (fn_init6)need("GameRenderer_nativeInit");
   fn_int media_init = (fn_int)need("GLMediaPlayer_nativeInit");
   fn_void engine_init = (fn_void)need("Game_nativeInit");
@@ -291,8 +567,6 @@ void port_run(void) {
   f_render = (fn_void)need("GameRenderer_nativeRender");
   f_pause = (fn_void)try("GameGLSurfaceView_nativePause");
   f_done = (fn_void)try("GameRenderer_nativeDone");
-  f_key_down = (fn_void)try("Game_nativeOnKeyDown");
-  f_key_up = (fn_void)try("Game_nativeOnKeyUp");
 
   get_info(g_jni_env, game_cls, jni_str("US"), jni_str("GL_00"),
            jni_str("sony ericsson_R800i"), jni_str("2.3.4"));
@@ -309,6 +583,54 @@ void port_run(void) {
   f_resize(g_jni_env, renderer_cls, g_mc2_hud_w, g_mc2_hud_h);
   f_resume(g_jni_env, view_cls);
   debugPrintf("[mc2] resumed, frame loop\n");
+  } else {
+    /* The store build: the game creates its own GL context through
+     * ContextFactory (the APK's Java side is patched, so the DRM and installer
+     * calls answer themselves), then the renderer is driven by the surface
+     * callbacks. Each step is logged: the first one that fails says where this
+     * generation and our context disagree. */
+    fn_void engine_init = (fn_void)need("Game_nativeInit");
+    /* Java calls are logged from here on: this generation asks its host for
+     * objects (assets, context, package name) during onCreate, and a NULL in
+     * the answer is what it writes through. The first call that returns
+     * nothing is the one to look at. */
+    extern int g_jni_log;
+    g_jni_log = 1;
+    f_on_create = (fn_void)need("Game_nativeOnCreate");
+    f_on_resume = (fn_void)try("Game_nativeOnResume");
+    f_on_pause = (fn_void)try("Game_nativeOnPause");
+    f_on_stop = (fn_void)try("Game_nativeOnStop");
+    f_on_destroy = (fn_void)try("Game_nativeOnDestroy");
+    f_surface_created = (fn_void)need("GameRenderer_nativeOnSurfaceCreated");
+    f_surface_changed = (fn_void)need("GameRenderer_nativeOnSurfaceChanged");
+    f_draw_frame = (fn_void)need("GameRenderer_nativeOnDrawFrame");
+    f_context_create = (fn_void)try("ContextFactory_nativeCreateContext");
+    f_context_destroy = (fn_void)try("ContextFactory_nativeDestroyContext");
+
+    /* nativeInit first: on Android it runs from the Java constructor, before
+     * onCreate, and it is what leaves the globals onCreate later writes
+     * through. Called last (as an earlier version did) those stay NULL. */
+    debugPrintf("[mc2] engine nativeInit (before onCreate)\n");
+    engine_init(g_jni_env, game_cls);
+
+    long ctx = 0;
+    if (f_context_create) {
+      debugPrintf("[mc2] ContextFactory.createContext\n");
+      ctx = ((long (*)(void *, void *))(void *)f_context_create)(g_jni_env, game_cls);
+      debugPrintf("[mc2] ContextFactory returned 0x%lx\n", ctx);
+    }
+    debugPrintf("[mc2] Game.onCreate (ctx 0x%lx)\n", ctx);
+    ((void (*)(void *, void *, long))(void *)f_on_create)(g_jni_env, game_cls, ctx);
+    debugPrintf("[mc2] Game.onResume\n");
+    if (f_on_resume)
+      f_on_resume(g_jni_env, game_cls);
+    debugPrintf("[mc2] renderer onSurfaceCreated\n");
+    f_surface_created(g_jni_env, renderer_cls);
+    debugPrintf("[mc2] renderer onSurfaceChanged %dx%d\n", g_mc2_screen_w, g_mc2_screen_h);
+    f_surface_changed(g_jni_env, renderer_cls);
+    f_render = f_draw_frame;
+    debugPrintf("[mc2] lifecycle boot done, frame loop\n");
+  }
 
   g_eng.env = g_jni_env;
   g_eng.obj = game_cls;

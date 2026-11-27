@@ -243,7 +243,12 @@ static int sound_loaded(int id) {
  * const JMethod *m). */
 
 /* ---- strings ---------------------------------------------------------- */
-static JNI_H_DECL(h_sd_path) { return ret_str(MC2_SD_PATH); }
+/* The external files directory the engine is told about: it differs between
+ * the 1.0.0/1.0.5 layout and the store build (mc2_main.c picks one). */
+static JNI_H_DECL(h_sd_path) {
+  extern const char *g_mc2_sd_path;
+  return ret_str(g_mc2_sd_path ? g_mc2_sd_path : MC2_SD_PATH);
+}
 static JNI_H_DECL(h_package) { return ret_str(PORT_PACKAGE); }
 static JNI_H_DECL(h_country) { return ret_str(MC2_COUNTRY); }
 static JNI_H_DECL(h_empty_str) { return ret_str(""); }

@@ -34,6 +34,7 @@
 #define MC2_LIB          "libsandstorm2.so"
 #define MC2_VERSION      "1.0.5"
 #define MC2_LIB_SIZE_100 6394280UL
+#define MC2_LIB_SIZE_127 6601880 /* 1.2.7 (ANMP.GloftBPHM.ML) */
 #define MC2_LIB_SIZE_105 7931887UL
 
 /* Both builds keep their data in <shared storage>/gameloft/games/GloftBPHP/;
@@ -46,7 +47,11 @@
 
 /* The shared-storage folder the engine's Java side is handed (getPath /
  * getAbsolutePath); the data folder hangs under it. */
-#define MC2_SD_PATH "/sdcard/gameloft/games/GloftBPHP/"
+/* What the engine is told its external files directory is. Two layouts, one
+ * per build: the 1.0.0/1.0.5 releases used the old shared folder, the store
+ * build (GloftBPHM) asks for the scoped-storage one. */
+#define MC2_SD_PATH      "/sdcard/gameloft/games/GloftBPHP/"
+#define MC2_SD_PATH_BPHM "/sdcard/Android/data/com.gameloft.android.ANMP.GloftBPHM.ML/files/"
 
 /* Any APK that carries the engine library is the game's, whatever it is
  * called (the runtime does not read its manifest for this port). */

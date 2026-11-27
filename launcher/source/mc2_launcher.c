@@ -1,26 +1,38 @@
-/* mc2_launcher.c -- the launcher's pre-flight check for Modern Combat 2.
+/* mc2_launcher.c -- the launcher's pre-flight check for Modern Combat 2, and
+ * the build chooser.
  *
  * The launcher (64-bit) runs before the game program is installed, so it is
  * the only place a player can read what is wrong before anything is written
- * to the SD card. It answers two hooks:
+ * to the SD card. It answers these hooks:
  *
- *   port_launcher_check    the game data is where the engine will look for
- *                          it (one of the layouts the releases use);
- *   port_launcher_apk_note which engine build the APK carries, by the size
- *                          of lib/armeabi-v7a/libsandstorm2.so.
+ *   port_launcher_prepare  when more than one game APK is present, ask which
+ *                          one to run and record the answer (build.txt);
+ *   port_launcher_check    the game data is where the engine will look for it;
+ *   port_launcher_apk_note which engine build the APK carries, by the size of
+ *                          lib/armeabi-v7a/libsandstorm2.so.
+ *
+ * The 32-bit program reads build.txt (mc2_main.c, port_after_apk_find) and
+ * loads that APK, so the choice survives into the arm32 side. Nothing is
+ * unpacked here: the game program already takes the library out of the APK it
+ * is told to use.
  *
  * MIT.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
 #include <sys/stat.h>
+
+#include <switch.h>
 
 #include "launcher.h"
 #include "port_config.h"
 #include "rt_apkfind.h"
 
 #define MC2_LIB_ENTRY "lib/armeabi-v7a/libsandstorm2.so"
+#define MC2_CHOICE_FILE "/switch/" PORT_NAME "/build.txt"
+#define MC2_MAX_APKS 8
 
 static int in_game_dir(const char *rel, unsigned long *size) {
   char path[512];
@@ -33,9 +45,11 @@ static int in_game_dir(const char *rel, unsigned long *size) {
   return 1;
 }
 
-/* The one layout the two supported builds use (the same folder mc2_main.c
- * reads). */
-#define MC2_DATA_DIR "gameloft/games/GloftBPHP/data"
+/* The layouts this port reads (the same folders mc2_main.c accepts). */
+static const char *const k_data_dirs[] = {
+    "gameloft/games/GloftBPHP/data", /* 1.0.0, 1.0.5 */
+    "gameloft/games/GloftBPHM/data", /* 1.2.7 */
+};
 
 /* Any installed override (a forwarder id folder with an exefs.nsp): its
  * presence is the one piece of evidence a failed start cannot fake -- the
@@ -63,27 +77,152 @@ static int find_override(char *out, size_t cap) {
   return n;
 }
 
+/* =========================================================== build chooser
+ * Only when there is a real choice: one APK starts as it always did. */
+typedef struct {
+  char name[256];       /* file name, as the game program will see it */
+  unsigned long lib;    /* size of the engine library inside it */
+  const char *build;    /* "1.0.0", "1.0.5", "1.2.7" or "unknown" */
+} Mc2Apk;
+
+static int lib_probe(const RtZipEntry *e, void *ctx) {
+  if (!strcmp(e->name, MC2_LIB_ENTRY)) {
+    *(unsigned long *)ctx = e->size;
+    return 1; /* stop */
+  }
+  return 0;
+}
+
+/* Labelled by what the APK declares, not by the file name: the GloftBPHM
+ * release people call "1.2.7" is versionName 1.1.5 (versionCode 115) in its
+ * manifest, which is what the engine logs. */
+static const char *build_of(unsigned long lib) {
+  if (lib == MC2_LIB_SIZE_100)
+    return "1.0.0";
+  if (lib == MC2_LIB_SIZE_105)
+    return "1.0.5";
+  if (lib == MC2_LIB_SIZE_127)
+    return "1.1.5";
+  return "unknown";
+}
+
+/* The APKs in the game folder that carry the engine library. */
+static int scan_apks(Mc2Apk *out, int cap) {
+  DIR *d = opendir("/switch/" PORT_NAME);
+  if (!d)
+    return 0;
+  int n = 0;
+  struct dirent *e;
+  while ((e = readdir(d)) && n < cap) {
+    size_t len = strlen(e->d_name);
+    if (len < 5 || strcasecmp(e->d_name + len - 4, ".apk"))
+      continue;
+    char path[512];
+    snprintf(path, sizeof path, "/switch/" PORT_NAME "/%s", e->d_name);
+    unsigned long lib = 0;
+    if (rt_zip_walk_path(path, lib_probe, &lib) != 0 || !lib)
+      continue;
+    snprintf(out[n].name, sizeof out[n].name, "%s", e->d_name);
+    out[n].lib = lib;
+    out[n].build = build_of(lib);
+    n++;
+  }
+  closedir(d);
+  return n;
+}
+
+static void save_choice(const char *name) {
+  FILE *f = fopen(MC2_CHOICE_FILE, "wb");
+  if (!f) {
+    printf("  (could not write %s; the first APK found will be used)\n", MC2_CHOICE_FILE);
+    return;
+  }
+  fprintf(f, "%s\n", name);
+  fclose(f);
+}
+
+/* Draws the list and returns the chosen index, or -1 if the player asked to
+ * stop. Plain text on the console, English, one line per build. */
+static int choose_apk(const Mc2Apk *apks, int n) {
+  PadState pad;
+  padConfigureInput(8, HidNpadStyleSet_NpadStandard);
+  padInitializeAny(&pad);
+  int sel = 0;
+  int redraw = 1;
+  for (;;) {
+    if (redraw) {
+      consoleClear();
+      printf("\x1b[1;1HModern Combat 2 -- choose the build to run\n\n");
+      for (int i = 0; i < n; i++)
+        printf("  %s %-8s  %s\n", i == sel ? ">" : " ", apks[i].build, apks[i].name);
+      printf("\n  D-Pad: select    A: run    +: exit\n");
+      consoleUpdate(NULL);
+      redraw = 0;
+    }
+    padUpdate(&pad);
+    u64 down = padGetButtonsDown(&pad);
+    if (down & HidNpadButton_Plus)
+      return -1;
+    if (down & HidNpadButton_A)
+      return sel;
+    if (down & HidNpadButton_Down) {
+      sel = (sel + 1) % n;
+      redraw = 1;
+    }
+    if (down & HidNpadButton_Up) {
+      sel = (sel + n - 1) % n;
+      redraw = 1;
+    }
+    svcSleepThread(16000000ULL); /* 60 Hz */
+  }
+}
+
+int port_launcher_prepare(void) {
+  static Mc2Apk apks[MC2_MAX_APKS];
+  int n = scan_apks(apks, MC2_MAX_APKS);
+  if (n <= 1) {
+    if (n == 1)
+      save_choice(apks[0].name); /* keep build.txt honest when one is left */
+    return 0;
+  }
+  int sel = choose_apk(apks, n);
+  if (sel < 0)
+    return 1; /* the player asked to stop: the launcher exits */
+  save_choice(apks[sel].name);
+  printf("\n  Starting %s (%s)\n", apks[sel].name, apks[sel].build);
+  consoleUpdate(NULL);
+  svcSleepThread(400000000ULL);
+  consoleClear();
+  return 0;
+}
+
 int port_launcher_check(char *status, size_t scap, char *help, size_t hcap) {
-  char rel[256];
-  snprintf(rel, sizeof rel, "%s/Constants.bin", MC2_DATA_DIR);
-  int have = in_game_dir(rel, NULL);
-  snprintf(rel, sizeof rel, "%s/3d.pak", MC2_DATA_DIR);
-  have = have && in_game_dir(rel, NULL);
-  snprintf(rel, sizeof rel, "%s/2d.pak", MC2_DATA_DIR);
-  have = have && in_game_dir(rel, NULL);
-  if (have) {
+  const char *dir = NULL;
+  for (unsigned i = 0; i < sizeof k_data_dirs / sizeof k_data_dirs[0] && !dir; i++) {
+    char rel[256];
+    int have = 1;
+    for (const char *const *f = (const char *const[]){"Constants.bin", "3d.pak", "2d.pak", NULL};
+         *f && have; f++) {
+      snprintf(rel, sizeof rel, "%s/%s", k_data_dirs[i], *f);
+      have = in_game_dir(rel, NULL);
+    }
+    if (have)
+      dir = k_data_dirs[i];
+  }
+  if (dir) {
     char ov[256] = "";
     int n = find_override(ov, sizeof ov);
     if (n)
-      snprintf(status, scap, "game data: %s | installed: %s", MC2_DATA_DIR, ov);
+      snprintf(status, scap, "game data: %s | installed: %s", dir, ov);
     else
-      snprintf(status, scap, "game data: %s | installed: none yet", MC2_DATA_DIR);
+      snprintf(status, scap, "game data: %s | installed: none yet", dir);
     return 0;
   }
   snprintf(status, scap, "game data: MISSING");
   snprintf(help, hcap,
-           "Copy the game's data folder to:\n"
-           "  sdmc:/switch/" PORT_NAME "/" MC2_DATA_DIR "/\n"
+           "Copy the game's data folder to one of:\n"
+           "  sdmc:/switch/" PORT_NAME "/gameloft/games/GloftBPHP/data/\n"
+           "  sdmc:/switch/" PORT_NAME "/gameloft/games/GloftBPHM/data/\n"
            "    (Constants.bin, 2d.pak, 3d.pak, audio/, menus/, intro/, ...)");
   return -1;
 }
@@ -106,6 +245,7 @@ void port_launcher_apk_note(const char *apk_path) {
   }
   const char *what = size == MC2_LIB_SIZE_100 ? "1.0.0 (the PS Vita build)"
                      : size == MC2_LIB_SIZE_105 ? "1.0.5"
+                     : size == MC2_LIB_SIZE_127 ? "1.2.7"
                                                 : "an unknown build";
   printf("  engine: " MC2_LIB " %lu bytes -- %s\n", size, what);
 }
@@ -119,7 +259,8 @@ void port_launcher_instructions(void) {
   printf("  1. put your Modern Combat 2 APK in /switch/" PORT_NAME "\n"
          "     (any file name; it just has to contain\n"
          "     lib/armeabi-v7a/libsandstorm2.so; if the screen above shows\n"
-         "     an \"engine:\" line, this step is already done)\n");
+         "     an \"engine:\" line, this step is already done)\n"
+         "     several APKs are fine: the launcher then asks which to run\n");
 }
 
 void port_launcher_apk_help(void) {

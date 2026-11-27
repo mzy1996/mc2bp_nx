@@ -31,3 +31,10 @@ v1.2.7/
 deps/
 portlibs32/
 repo/
+
+# Archives and packs of the game (never redistributed)
+*.rar
+*.7z
+*.zip
+*.pak
+*.header
