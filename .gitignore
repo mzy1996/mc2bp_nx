@@ -1,0 +1,33 @@
+# Build outputs
+build/
+dist/
+*.elf
+*.nro
+*.nsp
+*.nso
+*.nacp
+*.build
+*.exe
+launcher/build/
+launcher/romfs/
+
+# Logs, captures and dumps
+*.log
+debug*.log
+capture-*.bmp
+*.ppm
+*.glsl
+
+# Game content: never redistributed
+gameloft/
+vita/
+v1.2.7/
+*.apk
+*.ipa
+*.mp4
+*.mjpeg
+
+# Third-party trees used only to build (fetched by tools/setup_deps.sh)
+deps/
+portlibs32/
+repo/
