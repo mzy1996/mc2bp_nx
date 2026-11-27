@@ -263,9 +263,8 @@ void port_run(void) {
    * automatic upscale), which is what made the picture small. The design-size
    * route needs the scale-up pass in mc2_gl_oes.c to work first, and that one
    * still comes out black. */
-  /* The surface size: the engine draws straight to the window. (Told the design
-   * size it draws into the corner and relies on a scale-up pass the driver did
-   * not cooperate with -- see mc2_scale.c.) */
+  /* The surface size: the engine draws straight to the window, which is the
+   * layout its menu layer is happiest with. */
   g_mc2_hud_w = g_mc2_screen_w;
   g_mc2_hud_h = g_mc2_screen_h;
 

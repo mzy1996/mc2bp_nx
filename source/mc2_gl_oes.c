@@ -348,10 +348,17 @@ static void wrap_glCompressedTexImage2D(unsigned target, int level, unsigned ifm
 /* The frame that reaches the screen: the viewport in force when the buffer is
  * handed over. If the engine leaves a 1024-wide viewport set, the picture is
  * squeezed, which is what the occasional stretched frame looks like. */
+/* After the buffer is out: give the engine its offscreen target back. Doing it
+ * before the swap is what made the screen go black. */
+void port_gl_after_swap(uint32_t frame) {
+  (void)frame;
+}
+
 void port_gl_before_swap(void) {
-  /* The scale-up pass is off: see the note at the top of mc2_scale.c. The game
-   * is drawn at the surface size, which is the configuration that plays. */
-  (void)mc2_scale_present;
+  /* The offscreen-target scale-up is off: it works (the frame reaches the
+   * screen) but the engine menu layer lays out for another stage size, so the
+   * picture is magnified past the window, and it costs two thirds of the frame
+   * rate. See mc2_scale.c for the whole story. */
   static unsigned n;
   n++;
   if (n <= 6 || n % 600 == 0) {
@@ -371,6 +378,14 @@ static void (*s_real_bindfb)(unsigned, unsigned);
 static unsigned s_vp_fixed;
 
 static void wrap_glBindFramebuffer(unsigned target, unsigned fb) {
+  /* The engine thinks it is drawing to the screen; it is drawing into the
+   * scale-up pass target instead, so the picture can be lifted to the window
+   * without copying a texture at swap time (which this driver ignores). */
+  {
+    unsigned off = mc2_scale_target();
+    if (off && fb == 0)
+      fb = off;
+  }
   s_fbo = fb;
   static unsigned logged;
   if (fb != s_fbo && logged < 24) {

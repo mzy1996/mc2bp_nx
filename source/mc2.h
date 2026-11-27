@@ -55,6 +55,10 @@ void mc2_gl_scale_suspend(int on);
 void mc2_scale_init(void);
 void mc2_scale_present(void);
 void mc2_scale_suspend(int on);
+/* Non-zero once the offscreen target exists; the GL layer sends the engine's
+ * screen binds there so the upscale has a frame the engine wrote itself. */
+unsigned mc2_scale_target(void);
+void mc2_scale_after_swap(void);
 void mc2_gl_set_interval(int interval);
 /* Save the next presented frame as capture-NNN.bmp in the game folder (the
  * runtime's capture; R+L+Plus asks for one). */

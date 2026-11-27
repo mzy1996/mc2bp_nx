@@ -1,26 +1,26 @@
-/* mc2_scale.c -- lift the game's frame from its design size to the window.
+/* mc2_scale.c -- the design-size frame lifted to the window.  NOT IN USE.
  *
- * The engine lays everything out for a screen the size of its own design space
- * and scales that to whatever it is told the surface is. Told 1280x720 it puts
- * the crosshair at 1280/2 = 640 *inside* a 1024-wide design and the 1.25x
- * scale carries it to 800 -- 160 px right of centre -- and it renders the world
- * into a 1024x720 offscreen target, which stretches the picture horizontally
- * by 1.25x. (The PS Vita ran 960x544, design and screen equal, which is why the
- * engine never had to handle this.)
+ * What it does, and what it is for: the engine centres the crosshair at
+ * screenWidth/2 and then scales its 1024-wide design to that width, so on a
+ * 1280x720 screen the crosshair sits at 800 -- 160 px right of centre. Told the
+ * design size instead (1024x600) and given this pass, the crosshair lands dead
+ * centre. The pass works: the engine renders into an offscreen target (its
+ * screen binds are redirected in mc2_gl_oes.c) and the result is drawn over the
+ * window.
  *
- * So the game is told the design size (1024x600) and draws there; this file
- * takes that picture and puts it on the window:
+ * Why it is off:
+ *   - the engine menu layer lays out for a different stage size, so the menu
+ *     comes out magnified past the edges;
+ *   - it costs two thirds of the frame rate (60 -> 17.7 fps);
+ *   - anything that updates a texture at swap time is invisible on this driver
+ *     (tried glCopyTexSubImage2D, glReadPixels + glTexSubImage2D, and
+ *     glReadPixels + glTexImage2D -- all black, no GL error, readback proved
+ *     the pixels were there). The offscreen target is the only route that
+ *     shows anything, and it is the one with the layout and speed cost.
  *
- *   glCopyTexSubImage2D  the design-sized corner of the framebuffer -> texture
- *   clear the window
- *   one textured quad over the whole window (linear, so it scales cleanly)
- *
- * Written the same way as the intro player (source/mc2_intro.c), whose GL path
- * is known to put pixels on the screen in this process: GLES 2 headers, direct
- * gl* calls, one program, one quad, client-side vertex arrays.
- *
- * MIT.
- */
+ * Turning it back on means solving the menu layout first: the stage the menu
+ * expects has to be found (HUD data says 1024x600, the Flash stage has been
+ * seen at 1600x900) and the target given that size, or the menu drawn at 1:1.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +28,7 @@
 #include <switch.h>
 
 #include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
 
 #include "mc2.h"
 #include "util.h"
@@ -36,7 +37,7 @@
 #define SCALE_DESIGN_W 1024
 #define SCALE_DESIGN_H 600
 
-static GLuint s_prog, s_tex;
+static GLuint s_prog, s_tex, s_fbo;
 static int s_ready, s_ok, s_suspended;
 static int s_logged_first, s_logged_draw;
 
@@ -102,17 +103,41 @@ void mc2_scale_init(void) {
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  /* Filled solid red for this test: if the screen is red the sampling works
-   * and only the upload path is at fault; if it stays black, the texture never
-   * reaches the shader at all. */
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SCALE_DESIGN_W, SCALE_DESIGN_H, 0, GL_RGBA,
                GL_UNSIGNED_BYTE, NULL);
+
+  /* The engine is asked to render into this target (its screen binds are
+   * redirected), so the texture holds a frame it drew itself -- no copying at
+   * swap time, which is the thing this driver refuses to show. */
+  glGenFramebuffers(1, &s_fbo);
+  glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_tex, 0);
+  GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  if (st != GL_FRAMEBUFFER_COMPLETE) {
+    debugPrintf("[scale] off: framebuffer 0x%x\n", (unsigned)st);
+    return;
+  }
   s_ok = 1;
-  debugPrintf("[scale] ready: %dx%d -> %dx%d\n", SCALE_DESIGN_W, SCALE_DESIGN_H, g_mc2_screen_w,
-              g_mc2_screen_h);
+  debugPrintf("[scale] ready: %dx%d -> %dx%d (target %u)\n", SCALE_DESIGN_W, SCALE_DESIGN_H,
+              g_mc2_screen_w, g_mc2_screen_h, (unsigned)s_fbo);
 }
 
 void mc2_scale_suspend(int on) { s_suspended = on; }
+
+/* Non-zero once the offscreen target exists: the engine is asked to render into
+ * it instead of the window, so the texture holds a frame it wrote itself. That
+ * is the whole point -- updating a texture at swap time is what the driver
+ * refuses to show. */
+unsigned mc2_scale_target(void) { return s_ok ? s_fbo : 0; }
+
+/* Called after the buffer has been swapped, never before: with an offscreen
+ * target bound at swap time nothing reaches the screen (that is what made this
+ * go black), so the engine gets its target back only once the frame is out. */
+void mc2_scale_after_swap(void) {
+  if (s_ok && !s_suspended)
+    glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
+}
 
 /* Called from port_gl_before_swap, just before the buffer is handed over. */
 void mc2_scale_present(void) {
@@ -135,38 +160,17 @@ void mc2_scale_present(void) {
   glDisable(GL_RASTERIZER_DISCARD);
 #endif
 
-  /* glCopyTexSubImage2D into the texture came back black on this driver even
-   * though it raised no error, while glReadPixels from the same buffer does
-   * return the frame. So the pixels are read back and uploaded explicitly. */
-  static unsigned char *s_pixels;
-  static int s_frame;
-  if (!s_pixels)
-    s_pixels = malloc((size_t)SCALE_DESIGN_W * SCALE_DESIGN_H * 4u);
-  glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, s_tex);
-  s_frame++;
-  if (s_pixels && s_frame <= 2) {
-    glReadPixels(0, 0, SCALE_DESIGN_W, SCALE_DESIGN_H, GL_RGBA, GL_UNSIGNED_BYTE, s_pixels);
-    /* The full re-upload, the same call that worked at init: glTexSubImage2D
-     * left the texture black on this driver. */
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SCALE_DESIGN_W, SCALE_DESIGN_H, 0, GL_RGBA,
-                 GL_UNSIGNED_BYTE, s_pixels);
-    static int upload_logged;
-    if (!upload_logged) {
-      upload_logged = 1;
-      debugPrintf("[scale] readback first pixels %u %u %u %u\n", s_pixels[0], s_pixels[1],
-                  s_pixels[2], s_pixels[3]);
-    }
-  }
-
   if (!s_logged_first) {
     s_logged_first = 1;
-    debugPrintf("[scale] after copy: gl error 0x%x\n", (unsigned)glGetError());
+    /* Read the frame out of the offscreen target itself: the engine drew it
+     * there, so this says whether the redirect works before the quad does. */
+    glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
     unsigned char px[4] = {0, 0, 0, 0};
     glReadPixels(SCALE_DESIGN_W / 2, SCALE_DESIGN_H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
-    debugPrintf("[scale] first frame, centre pixel %u %u %u %u\n", px[0], px[1], px[2], px[3]);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    debugPrintf("[scale] first frame from target, centre pixel %u %u %u %u\n", px[0], px[1],
+                px[2], px[3]);
   }
-
   glViewport(0, 0, g_mc2_screen_w, g_mc2_screen_h);
   glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
   glClear(GL_COLOR_BUFFER_BIT);
@@ -186,6 +190,7 @@ void mc2_scale_present(void) {
     glVertexAttribPointer((GLuint)pos, 2, GL_FLOAT, GL_FALSE, 0, quad);
   }
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
 
   if (!s_logged_draw) {
     s_logged_draw = 1;
