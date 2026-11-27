@@ -263,10 +263,11 @@ void port_run(void) {
    * automatic upscale), which is what made the picture small. The design-size
    * route needs the scale-up pass in mc2_gl_oes.c to work first, and that one
    * still comes out black. */
-  /* The design size: the engine draws there and mc2_scale.c lifts it to the
-   * window, which is what puts the crosshair back at the centre. */
-  g_mc2_hud_w = 1024;
-  g_mc2_hud_h = 600;
+  /* The surface size: the engine draws straight to the window. (Told the design
+   * size it draws into the corner and relies on a scale-up pass the driver did
+   * not cooperate with -- see mc2_scale.c.) */
+  g_mc2_hud_w = g_mc2_screen_w;
+  g_mc2_hud_h = g_mc2_screen_h;
 
   if (mc2_gl_init() != 0)
     fatal_error("The graphics could not start:\n%s\n\n(debug.log has the EGL details.)",

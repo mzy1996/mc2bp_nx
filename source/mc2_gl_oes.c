@@ -349,8 +349,9 @@ static void wrap_glCompressedTexImage2D(unsigned target, int level, unsigned ifm
  * handed over. If the engine leaves a 1024-wide viewport set, the picture is
  * squeezed, which is what the occasional stretched frame looks like. */
 void port_gl_before_swap(void) {
-  /* mc2_scale.c does the lifting (rewritten there after this one never ran). */
-  mc2_scale_present();
+  /* The scale-up pass is off: see the note at the top of mc2_scale.c. The game
+   * is drawn at the surface size, which is the configuration that plays. */
+  (void)mc2_scale_present;
   static unsigned n;
   n++;
   if (n <= 6 || n % 600 == 0) {

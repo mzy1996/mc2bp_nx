@@ -27,8 +27,8 @@ Tested on Atmosphère 1.12.1 / firmware 23.0.1, handheld, 1280×720 at 60 fps.
 | Menus and in-game HUD | working |
 | Touch screen, virtual stick, buttons | working |
 | Intro video | works via `logo.mjpeg` (see below); the engine has no decoder of its own |
-| Crosshair position | **off by 160 px horizontally** (engine/Flash scaling, being traced) |
-| Loading stutter | first load is slow: Mesa compiles 100+ shaders |
+| Crosshair position | **off by 160 px horizontally** -- open; the cause is known and written up in `source/mc2_scale.c` |
+| Loading stutter | first load is slow (Mesa compiles 100+ shaders); the driver reports no program-binary formats, so only the GLSL cache helps |
 
 ## What you need
 

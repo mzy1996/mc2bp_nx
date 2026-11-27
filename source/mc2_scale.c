@@ -22,6 +22,7 @@
  * MIT.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <switch.h>
@@ -101,6 +102,9 @@ void mc2_scale_init(void) {
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  /* Filled solid red for this test: if the screen is red the sampling works
+   * and only the upload path is at fault; if it stays black, the texture never
+   * reaches the shader at all. */
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SCALE_DESIGN_W, SCALE_DESIGN_H, 0, GL_RGBA,
                GL_UNSIGNED_BYTE, NULL);
   s_ok = 1;
@@ -126,20 +130,45 @@ void mc2_scale_present(void) {
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_BLEND);
   glDisable(GL_CULL_FACE);
+#ifdef GL_RASTERIZER_DISCARD
+  /* Left on by the engine it would throw every fragment away. */
+  glDisable(GL_RASTERIZER_DISCARD);
+#endif
 
+  /* glCopyTexSubImage2D into the texture came back black on this driver even
+   * though it raised no error, while glReadPixels from the same buffer does
+   * return the frame. So the pixels are read back and uploaded explicitly. */
+  static unsigned char *s_pixels;
+  static int s_frame;
+  if (!s_pixels)
+    s_pixels = malloc((size_t)SCALE_DESIGN_W * SCALE_DESIGN_H * 4u);
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, s_tex);
-  glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, SCALE_DESIGN_W, SCALE_DESIGN_H);
+  s_frame++;
+  if (s_pixels && s_frame <= 2) {
+    glReadPixels(0, 0, SCALE_DESIGN_W, SCALE_DESIGN_H, GL_RGBA, GL_UNSIGNED_BYTE, s_pixels);
+    /* The full re-upload, the same call that worked at init: glTexSubImage2D
+     * left the texture black on this driver. */
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SCALE_DESIGN_W, SCALE_DESIGN_H, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, s_pixels);
+    static int upload_logged;
+    if (!upload_logged) {
+      upload_logged = 1;
+      debugPrintf("[scale] readback first pixels %u %u %u %u\n", s_pixels[0], s_pixels[1],
+                  s_pixels[2], s_pixels[3]);
+    }
+  }
 
   if (!s_logged_first) {
     s_logged_first = 1;
+    debugPrintf("[scale] after copy: gl error 0x%x\n", (unsigned)glGetError());
     unsigned char px[4] = {0, 0, 0, 0};
     glReadPixels(SCALE_DESIGN_W / 2, SCALE_DESIGN_H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
     debugPrintf("[scale] first frame, centre pixel %u %u %u %u\n", px[0], px[1], px[2], px[3]);
   }
 
   glViewport(0, 0, g_mc2_screen_w, g_mc2_screen_h);
-  glClearColor(0, 0, 0, 1);
+  glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
   glClear(GL_COLOR_BUFFER_BIT);
 
   glUseProgram(s_prog);
@@ -160,6 +189,7 @@ void mc2_scale_present(void) {
 
   if (!s_logged_draw) {
     s_logged_draw = 1;
+    debugPrintf("[scale] after draw: gl error 0x%x\n", (unsigned)glGetError());
     debugPrintf("[scale] first draw: program %u, a_pos %d, viewport %dx%d\n", s_prog, pos,
                 g_mc2_screen_w, g_mc2_screen_h);
   }
