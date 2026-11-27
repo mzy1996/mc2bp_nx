@@ -258,19 +258,13 @@ void port_run(void) {
   JObj *view_cls = g_view_cls;
   JObj *media_cls = g_media_cls;
 
-  /* The rendering size the window is made at (config.ini [display]
-   * resolution: 1280x720 or 1920x1080). It is what the engine is told, what
-   * its Java side answers to getWidth/getHeight, and what the touch
-   * coordinates are scaled into -- the same scheme mc3_nx uses. */
-  dcr_window_size(&g_mc2_screen_w, &g_mc2_screen_h);
-  /* The engine lays the HUD out in its design space (1024x600) and scales that
-   * to the surface itself. Told the surface is 1280x720 it puts the crosshair
-   * at 1280/2 = 640 inside the design space, and the 1.25x scale pushes it to
-   * 800. Told the design size it puts it at 512, which the scale brings back to
-   * exactly 640. The window stays 1280x720: what changes is the size the game
-   * believes it draws into. */
-  g_mc2_hud_w = 1024;
-  g_mc2_hud_h = 600;
+  /* The surface size, not the design size: told 1024x600 the engine draws the
+   * whole game into the bottom-left 1024x600 of the window (there is no
+   * automatic upscale), which is what made the picture small. The design-size
+   * route needs the scale-up pass in mc2_gl_oes.c to work first, and that one
+   * still comes out black. */
+  g_mc2_hud_w = g_mc2_screen_w;
+  g_mc2_hud_h = g_mc2_screen_h;
 
   if (mc2_gl_init() != 0)
     fatal_error("The graphics could not start:\n%s\n\n(debug.log has the EGL details.)",
