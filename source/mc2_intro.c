@@ -202,7 +202,7 @@ static int play_one(const char *path) {
     return -1;
   }
 
-  mc2_gl_scale_suspend(1);
+  mc2_scale_suspend(1);
   int rc = gfx_init((int)h.width, (int)h.height);
   if (rc != 0) {
     free(jpeg);
@@ -276,7 +276,7 @@ static int play_one(const char *path) {
   if (audio_on)
     rt_audout_pump_stop();
   free(pcm);
-  mc2_gl_scale_suspend(0);
+  mc2_scale_suspend(0);
   debugPrintf("[intro] done\n");
   glDeleteTextures(1, &s_tex);
   glDeleteBuffers(1, &s_vbo);

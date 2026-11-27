@@ -50,6 +50,11 @@ void mc2_gl_target_size(int *w, int *h);
 /* The intro draws the whole window itself, so the scale-up pass steps aside
  * while it runs. */
 void mc2_gl_scale_suspend(int on);
+
+/* mc2_scale.c: the design-size frame lifted to the window. */
+void mc2_scale_init(void);
+void mc2_scale_present(void);
+void mc2_scale_suspend(int on);
 void mc2_gl_set_interval(int interval);
 /* Save the next presented frame as capture-NNN.bmp in the game folder (the
  * runtime's capture; R+L+Plus asks for one). */

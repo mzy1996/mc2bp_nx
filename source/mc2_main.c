@@ -263,8 +263,10 @@ void port_run(void) {
    * automatic upscale), which is what made the picture small. The design-size
    * route needs the scale-up pass in mc2_gl_oes.c to work first, and that one
    * still comes out black. */
-  g_mc2_hud_w = g_mc2_screen_w;
-  g_mc2_hud_h = g_mc2_screen_h;
+  /* The design size: the engine draws there and mc2_scale.c lifts it to the
+   * window, which is what puts the crosshair back at the centre. */
+  g_mc2_hud_w = 1024;
+  g_mc2_hud_h = 600;
 
   if (mc2_gl_init() != 0)
     fatal_error("The graphics could not start:\n%s\n\n(debug.log has the EGL details.)",
@@ -274,6 +276,7 @@ void port_run(void) {
    * decoder (on Android the platform MediaPlayer played it), so logo.mjpeg
    * built by tools/make_intro.py stands in for data/intro/logo.mp4. Skipped
    * when the file is not there, and skipped by any button. */
+  mc2_scale_init();
   mc2_intro_play();
   mc2_gl_set_interval(1);
 
