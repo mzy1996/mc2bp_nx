@@ -263,8 +263,8 @@ void port_run(void) {
    * automatic upscale), which is what made the picture small. The design-size
    * route needs the scale-up pass in mc2_gl_oes.c to work first, and that one
    * still comes out black. */
-  g_mc2_hud_w = g_mc2_screen_w;
-  g_mc2_hud_h = g_mc2_screen_h;
+  g_mc2_hud_w = 1024;
+  g_mc2_hud_h = 600;
 
   if (mc2_gl_init() != 0)
     fatal_error("The graphics could not start:\n%s\n\n(debug.log has the EGL details.)",
