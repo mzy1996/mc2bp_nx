@@ -330,8 +330,6 @@ static void wrap_glTexImage2D(unsigned target, int level, int ifmt, int w, int h
                 type, data ? "yes" : "NULL");
   }
   /* The HUD atlas, saved once so it can be looked at. */
-  if (w == 2048 && h == 2048 && data && type == 0x1401 && level == 0)
-    (void)0;   /* the atlas dump was for bring-up; no more files on the SD card */
   if (s_real_teximage2d)
     s_real_teximage2d(target, level, ifmt, w, h, border, fmt, type, data);
 }
@@ -366,7 +364,7 @@ static void wrap_glCompressedTexImage2D(unsigned target, int level, unsigned ifm
  * read back to prove the copy actually holds a picture. */
 static int s_design_w = 1024, s_design_h = 600;
 static unsigned s_scale_prog, s_scale_tex, s_scale_vbo;
-static int s_scale_tried, s_scale_on, s_scale_logged;
+static int s_scale_tried, s_scale_on, s_scale_logged, s_draw_logged;
 static int s_scale_suspended;   /* the intro draws full-screen by itself */
 
 void mc2_gl_scale_suspend(int on) { s_scale_suspended = on; }
@@ -379,7 +377,7 @@ static const char *k_scale_fs =
     "precision mediump float;\n"
     "varying vec2 v_uv;\n"
     "uniform sampler2D u_tex;\n"
-    "void main() { gl_FragColor = texture2D(u_tex, v_uv); }\n";
+    "void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n";   /* solid red: a test */
 
 static unsigned scale_shader(unsigned type, const char *src) {
   unsigned sh = glCreateShader(type);
@@ -399,6 +397,7 @@ static void scale_setup(void) {
   unsigned vs = scale_shader(GL_VERTEX_SHADER, k_scale_vs);
   unsigned fs = scale_shader(GL_FRAGMENT_SHADER, k_scale_fs);
   if (!vs || !fs)
+  if (!vs || !fs) debugPrintf("[gl] scale-up: shader failed\n");
     return;
   s_scale_prog = glCreateProgram();
   glAttachShader(s_scale_prog, vs);
@@ -421,9 +420,17 @@ static void scale_setup(void) {
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, s_design_w, s_design_h, 0, GL_RGBA, GL_UNSIGNED_BYTE,
                NULL);
   s_scale_on = 1;
+  debugPrintf("[gl] scale-up ready: %dx%d -> %dx%d\n", s_design_w, s_design_h,
+              g_mc2_screen_w, g_mc2_screen_h);
 }
 
 static void scale_present(void) {
+  static int entry_logged;
+  if (!entry_logged) {
+    entry_logged = 1;
+    debugPrintf("[gl] scale_present first call: tried %d on %d suspended %d\n",
+                s_scale_tried, s_scale_on, s_scale_suspended);
+  }
   if (!s_scale_tried)
     scale_setup();
   if (!s_scale_on || s_scale_suspended)
@@ -453,24 +460,37 @@ static void scale_present(void) {
   }
 
   glViewport(0, 0, g_mc2_screen_w, g_mc2_screen_h);
-  glClearColor(0, 0, 0, 1);
+  /* Magenta while this is being brought up: if the screen is magenta the clear
+   * below reaches it and only the quad draw does not; if it stays black,
+   * nothing this pass does is reaching the screen at all. */
+  glClearColor(1.0f, 0.0f, 1.0f, 1.0f);
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 
   glUseProgram(s_scale_prog);
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, s_scale_tex);
   glUniform1i(glGetUniformLocation(s_scale_prog, "u_tex"), 0);
-  glBindBuffer(GL_ARRAY_BUFFER, s_scale_vbo);
+  /* A client-side array rather than a buffer object: one less piece of state
+   * that the engine may have left in an unexpected place. */
+  static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
   int pos = glGetAttribLocation(s_scale_prog, "a_pos");
   if (pos >= 0) {
     glEnableVertexAttribArray((unsigned)pos);
-    glVertexAttribPointer((unsigned)pos, 2, GL_FLOAT, GL_FALSE, 0, (void *)0);
+    glVertexAttribPointer((unsigned)pos, 2, GL_FLOAT, GL_FALSE, 0, quad);
   }
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  if (!s_draw_logged) {
+    s_draw_logged = 1;
+    debugPrintf("[gl] scale-up draw: program %u, a_pos %d\n", s_scale_prog, pos);
+  }
 }
 
 void port_gl_before_swap(void) {
-  scale_present();
+  /* The scale-up pass is off: it never reached the screen in testing, and the
+   * game is drawn at the surface size meanwhile (see g_mc2_hud_w in mc2_main.c).
+   * The pass and its diagnostics are kept for when that is picked up again. */
+  (void)scale_present;
   static unsigned n;
   n++;
   if (n <= 6 || n % 600 == 0) {

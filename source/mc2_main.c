@@ -263,8 +263,8 @@ void port_run(void) {
    * automatic upscale), which is what made the picture small. The design-size
    * route needs the scale-up pass in mc2_gl_oes.c to work first, and that one
    * still comes out black. */
-  g_mc2_hud_w = 1024;
-  g_mc2_hud_h = 600;
+  g_mc2_hud_w = g_mc2_screen_w;
+  g_mc2_hud_h = g_mc2_screen_h;
 
   if (mc2_gl_init() != 0)
     fatal_error("The graphics could not start:\n%s\n\n(debug.log has the EGL details.)",
@@ -373,10 +373,6 @@ void port_run(void) {
     /* The gameswf viewport is left to the engine: overriding it here scaled
      * the Flash layer on top of the engine own scaling, which put the
      * crosshair at screenWidth/2 * (screenWidth/1024), not at the centre. */
-    /* Automatic captures at known moments, so a picture taken inside a
-     * mission can be measured without asking the player to press a combo. */
-    if (frame == 420 || frame == 900 || frame == 1800)
-      mc2_gl_capture();
   }
   rt_applet_stop();
   debugPrintf("[mc2] exit after %llu frames\n", (unsigned long long)frame);
