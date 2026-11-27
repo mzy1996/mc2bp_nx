@@ -57,6 +57,46 @@ Requires devkitPro with devkitA64 and devkitARM, and MSYS2.
 `tools/check_npdm.py`), so a broken NSO or NPDM fails the build instead of the
 console.
 
+## Controls
+
+The game build this port runs (1.0.5) has no keyboard: its actions are HUD
+controls drawn on the screen, and the engine ignores key-down entirely. So each
+button is sent twice — as an Android key code (which a 1.0.0 build understands)
+and as a touch on the matching on-screen control (which 1.0.5 needs). Touch
+coordinates come from the HUD data (`menus/HUDs/HUD1.array`), in its 1024x600
+design space.
+
+| Switch | Action | Key code | On-screen control |
+|---|---|---|---|
+| **ZR** | fire | `BUTTON_R1` (103) | `Fire` (944, 480) |
+| **ZL** | aim / iron sight | `BUTTON_L1` (102) | `iron_sight` (990, 566) |
+| **A** | crouch | `DPAD_CENTER` (23) | `crouch` (33, 572) |
+| **Y** | reload | `BUTTON_X` (99) — the PS Vita port's SQUARE | — |
+| **X** | — | `BUTTON_Y` (100) | — |
+| **L** | switch weapon | — | `Weapon0` (762, 489) |
+| **R** | grenade | — | `GrenadeThrowback` (762, 528) |
+| **B** | — | — | `Weapon1` (762, 489) |
+| **+** | pause | `BACK` (4) | — |
+| **−** | select | `BUTTON_SELECT` (109) | — |
+| **D-pad** | directions | `DPAD_*` (19–22) | — |
+| **Left stick** | move | `DPAD_*` (1.0.0) | synthetic drag on the thumbstick, centre (128, 475), radius 88 |
+| **Right stick** | look | — | synthetic drag on the look area |
+| **Touch screen** | menus, on-screen buttons | — | passed straight through |
+| **R + L + −** | save a frame as `capture-NNN.bmp` | — | — |
+
+Two details that took measuring rather than guessing:
+
+* The left stick's synthetic touch starts at the *centre* of the thumbstick's
+  control box (design 128, 475). At the box's edge — the first guess — pushing
+  up left the control and the engine read the drag as camera movement.
+* A lift is held for a few frames after the stick returns to centre. Releasing
+  and pressing the same touch point again at once is ignored by the engine, so
+  without that hysteresis the stick worked for a moment and then stopped.
+
+Both sticks are read from every npad slot plus the handheld one: which slot a
+controller lands in is hid's business, and this is a single-player game, so a
+docked Pro Controller and the handheld Joy-Cons are read the same way.
+
 ## Layout
 
 | path | |
