@@ -30,7 +30,6 @@ Tested on Atmosphère 1.12.1 / firmware 23.0.1, handheld, 1280×720 at 60 fps.
 | Touch screen, virtual stick, buttons | working |
 | Intro video | works via `logo.mjpeg` (see below); the engine has no decoder of its own |
 | Crosshair position | **off by 160 px horizontally** -- cause fully traced, not fixed; see below |
-| Loading stutter | first load is slow (Mesa compiles 100+ shaders); the driver reports no program-binary formats, so only the GLSL cache helps |
 
 ## The crosshair offset
 
