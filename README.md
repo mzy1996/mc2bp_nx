@@ -27,8 +27,42 @@ Tested on Atmosphère 1.12.1 / firmware 23.0.1, handheld, 1280×720 at 60 fps.
 | Menus and in-game HUD | working |
 | Touch screen, virtual stick, buttons | working |
 | Intro video | works via `logo.mjpeg` (see below); the engine has no decoder of its own |
-| Crosshair position | **off by 160 px horizontally** -- open; the cause is known and written up in `source/mc2_scale.c` |
+| Crosshair position | **off by 160 px horizontally** -- cause fully traced, not fixed; see below |
 | Loading stutter | first load is slow (Mesa compiles 100+ shaders); the driver reports no program-binary formats, so only the GLSL cache helps |
+
+## The crosshair offset
+
+The aiming crosshair is drawn 160 px right of centre at 1280x720 (800 instead of
+640). Everything below was measured on hardware, not guessed.
+
+**Where it comes from.** The engine lays the HUD out with a horizontal basis of
+1024 while the screen is 1280, and it places the crosshair at *screenWidth/2*
+inside that basis. So the value it stores is `640`, and the draw multiplies by
+`1280/1024`: `640 * 1.25 = 800`. Vertically the basis is the screen height, so
+`360` stays `360` -- which is why only x is wrong.
+
+**Why the obvious fixes do not work.**
+
+| approach | outcome |
+|---|---|
+| report the design size (1024x600 / 960x540) | the Flash menu lays out for a different stage and overflows the screen |
+| render offscreen and scale up | the engine renders one frame into the target and then stops drawing into it while still running at 60 fps (six variants tried) |
+| patch the `1600`/`900` HUD rectangle constants | they live in `.rodata`, read-only after `so_finalize`; once made writable they turn out not to drive the layout |
+| patch `Hud::GetAbsPixelsPositionForReticle`'s ratios | the symbol survives but the call sites are inlined, so patching it changes nothing |
+| move the control that receives the screen centre | that control is the invisible look/touch area (animation object is NULL); moving it kills the right stick and leaves the crosshair alone |
+| move the real crosshair control | it is written every frame with `x = screenWidth^2/2048`; recentring it makes the weapon swing right and back, because the aiming code reads that value |
+
+**What is known about the real crosshair control.** It is written every frame
+with `y = screenHeight/2` and `x = screenWidth^2/2048`, carries an animation
+object, and its id is 0. The value that would centre it (`screenWidth/2`) is also
+the value the aiming code consumes, which is the knot that is not untied yet.
+
+**Useful when picking this up.** The runtime has a writable phase
+(`so_map_writable()` ... `so_finalize()`) in which the engine image is RW at its
+final addresses; a patch laid down there survives into the sealed image. That is
+how the position hook above was installed at all. The stock A32 branch call
+(an ARM `ldr pc,[pc,#-4]` stub) is an undefined instruction in Thumb code -- use
+the Thumb form (`ldr.w pc,[pc,#0]`).
 
 ## What you need
 
