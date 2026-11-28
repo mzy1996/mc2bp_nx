@@ -1,5 +1,7 @@
 # Modern Combat 2: Black Pegasus — Nintendo Switch
 
+**[English](README.md) | [中文](README.zh-CN.md)**
+
 An unofficial port of Gameloft's *Modern Combat 2: Black Pegasus* (Android
 **armeabi-v7a**) to the Nintendo Switch, running the game's own 32-bit native
 engine — no emulator and no Java VM.
@@ -108,7 +110,7 @@ design space.
 | **Y** | reload | `BUTTON_X` (99) — the PS Vita port's SQUARE | — |
 | **X** | — | `BUTTON_Y` (100) | — |
 | **L** | switch weapon | — | `Weapon0` (762, 489) |
-| **R** | grenade | — | `GrenadeThrowback` (762, 528) |
+| **R** | grenade | — | grenade button (972, 342) |
 | **B** | — | — | `Weapon1` (762, 489) |
 | **+** | pause | `BACK` (4) | — |
 | **−** | select | `BUTTON_SELECT` (109) | — |
