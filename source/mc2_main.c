@@ -41,6 +41,14 @@
 
 #include "mc2.h"
 
+/* The crosshair is several controls -- a centre dot and the arms -- each with its
+ * own AnimObject. Every one of them is written from HUDControl::DisplaceRelative
+ * ToAnchor, so that caller is the signal: whatever it writes is a crosshair
+ * piece, and remembering those objects lets their drawing be shifted by identity
+ * from then on, including while auto-aim drags the crosshair onto a target. */
+static void *g_reticle_anims[24];
+static unsigned g_reticle_count;
+
 so_module g_mc2_mod;
 static unsigned long g_lib_size; /* which engine build: 6394280 = 1.0.0, 7931887 = 1.0.5 */
 
@@ -157,89 +165,45 @@ int port_after_apk_find(void) { return 0; }
  * searched for and brought down to the screen size. After that the ratio is
  * 1.0, and the stored value, the draw and the aiming code all agree at 640.
  */
-static int plausible(const void *p) {
-  const uintptr_t a = (uintptr_t)p;
-  return a > 0x1000 && !(a & 3) && a < 0x80000000u;
-}
+/* Shots always leave from the middle of the screen; the engine draws the
+ * crosshair from a position it displaces by a fixed 160 px. Shifting the value
+ * handed to the draw -- and only that value -- puts the crosshair where the
+ * bullets actually go, and keying on the AnimObject keeps it working while
+ * auto-aim moves the crosshair around. */
+static float g_reticle_ref_x, g_reticle_ref_y; /* where the engine puts the dot */
+static int g_reticle_ref_valid;
 
-/* Walk the engine's own chain to the HUD rectangle and make it the screen size.
- *
- * Hud::GetAbsPixelsPositionForReticle multiplies the design position by
- * (rectangle width / screen width). The rectangle is not a constant and not a
- * (w,h) pair anywhere findable by scanning, but the engine reaches it through
- * four pointers, and HUDControl keeps the engine at +0xD0:
- *     engine +0x48 -> +0x10 -> +0xCC -> [-4]  = the rectangle object
- * Its width is [obj+0x1C] - [obj+0x14] and height [obj+0x20] - [obj+0x18].
- * Setting those spans to the screen size makes the ratio exactly 1.0, so the
- * stored value, the draw and the aiming code all agree at the centre. */
-static void patch_hud_rect(void *self) {
-  static int done;
-  if (done)
-    return;
-  done = 1;
-  /* Which offset holds the engine: dump the control's words once. */
-  {
-    static int dumped;
-    if (!dumped) {
-      dumped = 1;
-      for (int off = 0; off <= 0x140; off += 4) {
-        unsigned v = *(const unsigned *)((const char *)self + off);
-        if (v > 0x1000 && !(v & 3))
-          debugPrintf("[aim] ctrl+0x%03x = 0x%08x\n", off, v);
+static void mc2_set_position(void *obj, float x, float y, float z) {
+  int in_list = 0;
+  for (unsigned i = 0; i < g_reticle_count; i++)
+    if (g_reticle_anims[i] == obj)
+      in_list = 1;
+
+  if (in_list && g_mc2_screen_w > 0) {
+    g_reticle_ref_x = x;
+    g_reticle_ref_y = y;
+    g_reticle_ref_valid = 1;
+    x -= (float)g_mc2_screen_w / 8.0f;
+  } else if (g_reticle_ref_valid && g_mc2_screen_w > 0) {
+    const float dx = x - g_reticle_ref_x;
+    const float dy = y - g_reticle_ref_y;
+    if (dx > -90.0f && dx < 90.0f && dy > -80.0f && dy < 80.0f) {
+      /* A crosshair arm: shift it now and take it into the table, so from the
+       * next frame on the write-side correction handles it and the drawing side
+       * stops touching it. */
+      /* Five is what the crosshair is made of: the dot and four arms. Anything
+       * beyond that is another HUD element that happened to be drawn nearby, and
+       * registering it drags it along (the grenade counter's digits were). */
+      if (g_reticle_count < 6) {
+        g_reticle_anims[g_reticle_count++] = obj;
+        debugPrintf("[aim] crosshair piece %u registered from the draw side\n", g_reticle_count);
       }
+      x -= (float)g_mc2_screen_w / 8.0f;
     }
   }
-  void *engine = NULL;
-  for (int off = 0; off <= 0x140; off += 4) {
-    void *cand = *(void **)((char *)self + off);
-    if (plausible(cand) && cand != (void *)self) {
-      engine = cand;
-      break;
-    }
-  }
-  if (!plausible(engine)) {
-    debugPrintf("[aim] no engine pointer in the control\n");
-    return;
-  }
-  char *p = *(char **)((char *)engine + 72);
-  if (plausible(p))
-    p = *(char **)(p + 16);
-  else
-    p = NULL;
-  if (plausible(p))
-    p = *(char **)(p + 204);
-  else
-    p = NULL;
-  if (plausible(p))
-    p = *(char **)(p - 4);
-  else
-    p = NULL;
-  if (!plausible(p)) {
-    debugPrintf("[aim] rectangle chain broken\n");
-    return;
-  }
-  const float w = *(float *)(p + 0x1C) - *(float *)(p + 0x14);
-  const float h = *(float *)(p + 0x20) - *(float *)(p + 0x18);
-  debugPrintf("[aim] hud rectangle is %.1fx%.1f, screen %dx%d\n", w, h, g_mc2_screen_w,
-              g_mc2_screen_h);
-  if (w > 100.0f && w < 8000.0f && h > 100.0f && h < 8000.0f) {
-    *(float *)(p + 0x1C) = *(float *)(p + 0x14) + (float)g_mc2_screen_w;
-    *(float *)(p + 0x20) = *(float *)(p + 0x18) + (float)g_mc2_screen_h;
-    debugPrintf("[aim] hud rectangle set to the screen size\n");
-  }
-}
-
-/* HUDControl::SetAbsolutePosition, reimplemented: store pos - offset. The write
- * is what says the HUD is live, so the rectangle is patched from here. */
-static void mc2_set_absolute(void *self, const float *pos) {
-  const float off_x = *(const float *)((const char *)self + 0xFC);
-  const float off_y = *(const float *)((const char *)self + 0x100);
-  const float w = (float)g_mc2_screen_w;
-  const float h = (float)g_mc2_screen_h;
-  if (w > 0.0f && pos[1] == h / 2.0f && pos[0] == (w * w) / 2048.0f)
-    patch_hud_rect(self); /* the crosshair: the HUD is laid out by now */
-  *(float *)((char *)self + 0xDC) = pos[0] - off_x;
-  *(float *)((char *)self + 0xE0) = pos[1] - off_y;
+  *(float *)((char *)obj + 4) = x;
+  *(float *)((char *)obj + 8) = y;
+  *(float *)((char *)obj + 12) = z;
 }
 
 static void *final_addr(void *p) {
@@ -256,12 +220,180 @@ static void *final_addr(void *p) {
   return (void *)a;
 }
 
+static int plausible(const void *p) {
+  const uintptr_t a = (uintptr_t)p;
+  return a > 0x1000 && !(a & 3) && a < 0x80000000u;
+}
+
+/* The HUD rectangle, reached the way the engine reaches it.
+ *
+ * glitch::video::CCommonGLDriverBase::set2DProjection builds the HUD's
+ * projection from a rectangle object: width = [obj+0x1C] - [obj+0x14], height =
+ * [obj+0x20] - [obj+0x18]. That object is 1600x900 on a 1280x720 screen, which
+ * is why the HUD is laid out on a basis 1.25 times wider than the screen -- the
+ * crosshair ends up at 800 instead of 640 while the shots follow the layout
+ * value. Setting the rectangle to the screen size makes every consumer agree:
+ * the layout ratio becomes 1.0, the 2D projection becomes 1:1, and the drawn
+ * crosshair, the stored position and the bullet path are all 640.
+ *
+ * Three chains are tried because the driver can be reached from more than one
+ * place; the one whose rectangle actually reads 1600x900 is the right one. */
+static void patch_hud_rect(void *unused) {
+  /* The HUD is laid out before the Application pointer is published, so the
+   * first few attempts see NULL there. The crosshair is written every frame,
+   * so keep trying until it appears (with a ceiling so a failure is not silent
+   * forever). */
+  static int done, tries;
+  if (done)
+    return;
+  if (++tries > 900) {
+    done = 1;
+    debugPrintf("[aim] giving up on the rectangle after %d tries\n", tries);
+    return;
+  }
+  (void)unused;
+
+  void **slot = (void **)final_addr((void *)so_try_find_addr_rx(&g_mc2_mod, "app"));
+  void *app = (slot && plausible(slot) && plausible(*slot)) ? *slot : NULL;
+  if (!plausible(app))
+    return; /* not published yet: try again next frame */
+  debugPrintf("[aim] app %p (try %d)\n", app, tries);
+
+  void *cand[3] = {NULL, NULL, NULL};
+  if (plausible(app)) {
+    /* Application -> VideoDriver -> ... (the chain GetAbsPixelsPosition uses) */
+    void *p1 = *(void **)((char *)app + 72);
+    if (plausible(p1)) {
+      void *p2 = *(void **)((char *)p1 + 16);
+      if (plausible(p2)) {
+        void *p3 = *(void **)((char *)p2 + 204);
+        if (plausible(p3))
+          cand[0] = *(void **)((char *)p3 - 4);
+      }
+      /* Application -> driver -> [0xCC] -> [-4] (what set2DProjection does) */
+      void *p3 = *(void **)((char *)p1 + 204);
+      if (plausible(p3))
+        cand[1] = *(void **)((char *)p3 - 4);
+    }
+  }
+
+  for (int i = 0; i < 2; i++) {
+    if (!plausible(cand[i]))
+      continue;
+    /* The rectangle holds ints: set2DProjection subtracts them as integers and
+     * only then converts to float (vcvt.f32.s32), which is why reading the
+     * fields as floats printed 0.0. */
+    const int x0 = *(int *)((char *)cand[i] + 0x14);
+    const int y0 = *(int *)((char *)cand[i] + 0x18);
+    const int x1 = *(int *)((char *)cand[i] + 0x1C);
+    const int y1 = *(int *)((char *)cand[i] + 0x20);
+    const int w = x1 - x0;
+    const int h = y1 - y0;
+    debugPrintf("[aim] chain %d -> %p  rect %dx%d (%d,%d)-(%d,%d)\n", i, cand[i], w, h, x0, y0, x1,
+                y1);
+    if (w > 50 && w < 8000 && h > 50 && h < 8000) {
+      *(int *)((char *)cand[i] + 0x1C) = x0 + g_mc2_screen_w;
+      *(int *)((char *)cand[i] + 0x20) = y0 + g_mc2_screen_h;
+      debugPrintf("[aim] rect set to %dx%d\n", g_mc2_screen_w, g_mc2_screen_h);
+      done = 1;
+      return;
+    }
+  }
+  debugPrintf("[aim] no usable rectangle found\n");
+}
+
+/* HUDControl::SetAbsolutePosition, reimplemented: store pos - offset. The write
+ * is what says the HUD is live, so the rectangle is patched from here. */
+static unsigned g_caller_r5, g_caller_r6, g_caller_s18;
+
+static void mc2_set_absolute(void *self, const float *pos) {
+  /* DisplaceRelativeToAnchor keeps the anchor in r5, its int argument in r6 and
+   * its float argument in s18; those are still live when it calls us. Capture
+   * them before anything else clobbers the registers. */
+  {
+    unsigned r5v, r6v, s18v;
+    __asm__ volatile("mov %0, r5" : "=r"(r5v));
+    __asm__ volatile("mov %0, r6" : "=r"(r6v));
+    __asm__ volatile("vmov %0, s18" : "=r"(s18v));
+    g_caller_r5 = r5v;
+    g_caller_r6 = r6v;
+    g_caller_s18 = s18v;
+  }
+  {
+    const uintptr_t lr = (uintptr_t)__builtin_return_address(0);
+    const unsigned off = (unsigned)(lr - (uintptr_t)g_mc2_mod.load_virtbase);
+    const float wd = (float)g_mc2_screen_w;
+    const float hd = (float)g_mc2_screen_h;
+    /* DisplaceRelativeToAnchor moves several controls, not only the crosshair --
+     * a left-hand HUD element at x = 86 goes through it too. So the caller is
+     * necessary but not sufficient: the control also has to sit in the middle of
+     * the screen, which the crosshair always does (auto-aim moves it by tens of
+     * pixels at most) and that left element never does. */
+    const int central = wd > 0.0f && pos[0] > wd * 0.35f && pos[0] < wd * 0.75f &&
+                        pos[1] > hd * 0.25f && pos[1] < hd * 0.75f;
+    /* The crosshair reaches this function either directly from
+     * DisplaceRelativeToAnchor (0x251a6d) or through the vector2d overload it
+     * calls (0x252277). Both are needed; the central-position test keeps the
+     * left-hand HUD element, which also comes through them, out. */
+    const int from_displace = off == 0x251a6du || off == 0x252277u;
+    if (from_displace && central) {
+      void *anim = *(void **)((char *)self + 24);
+      if (anim) {
+        unsigned i = 0;
+        for (; i < g_reticle_count; i++)
+          if (g_reticle_anims[i] == anim)
+            break;
+        if (i == g_reticle_count && g_reticle_count < 24) {
+          g_reticle_anims[g_reticle_count++] = anim;
+          debugPrintf("[aim] crosshair piece %u: anim %p (caller +0x%x)\n", g_reticle_count, anim,
+                      off);
+        }
+      }
+    }
+  }
+  const float off_x = *(const float *)((const char *)self + 0xFC);
+  const float off_y = *(const float *)((const char *)self + 0x100);
+  const float w = (float)g_mc2_screen_w;
+  const float h = (float)g_mc2_screen_h;
+  if (w > 0.0f && pos[1] == h / 2.0f && pos[0] == (w * w) / 2048.0f) {
+    /* The caller is what decides the 800; its address says where in the engine
+     * to look. Logged once. */
+    static int who;
+    if (who < 4) {
+      who++;
+      const uintptr_t lr = (uintptr_t)__builtin_return_address(0);
+      const float s18f = *(const float *)&g_caller_s18;
+      float ax = 0.0f, ay = 0.0f;
+      if (g_caller_r5 > 0x1000 && !(g_caller_r5 & 3)) {
+        ax = *(const float *)(g_caller_r5 + 0xDC) + *(const float *)(g_caller_r5 + 0xFC);
+        ay = *(const float *)(g_caller_r5 + 0xE0) + *(const float *)(g_caller_r5 + 0x100);
+      }
+      debugPrintf("[aim] written by +0x%x  anchor %p at (%.1f, %.1f)  int %u  float %.3f\n",
+                  (unsigned)(lr - (uintptr_t)g_mc2_mod.load_virtbase), (void *)(uintptr_t)g_caller_r5,
+                  ax, ay, g_caller_r6, s18f);
+    }
+    patch_hud_rect(self);
+  }
+  const float cx = pos[0];
+  *(float *)((char *)self + 0xDC) = cx - off_x;
+  *(float *)((char *)self + 0xE0) = pos[1] - off_y;
+}
+
 static void install_render_hook(void) {
   void *setabs = final_addr(
       (void *)so_try_find_addr_rx(&g_mc2_mod, "_ZN10HUDControl19SetAbsolutePositionEN6glitch4core10position2dIfEE"));
   if (!setabs) {
     debugPrintf("[aim] SetAbsolutePosition not found\n");
     return;
+  }
+  void *setpos =
+      final_addr((void *)so_try_find_addr_rx(&g_mc2_mod, "_ZN10AnimObject11SetPositionEfff"));
+  if (setpos) {
+    uint16_t *stub2 = (uint16_t *)setpos;
+    stub2[0] = 0xF8DF;
+    stub2[1] = 0xF000;
+    *(uint32_t *)(stub2 + 2) = (uint32_t)(uintptr_t)mc2_set_position;
+    debugPrintf("[draw] SetPosition hooked at %p\n", setpos);
   }
   uint16_t *stub = (uint16_t *)setabs;
   stub[0] = 0xF8DF;
@@ -303,11 +435,7 @@ static void patch_reticle_scale(void) {
     base[0x5C + 2] = 0x07;
   }
 
-  /* No crosshair patch: leaving the engine alone is the only state where the
-   * reticle and the bullet path agree (both are the same offset position).
-   * Every correction tried made the sprite look centred while the shots kept
-   * the old path, which is worse to play than a reticle that sits right of
-   * centre but hits what it covers. */
+  install_render_hook();
   debugPrintf("[patch] writable-phase patches: %u constants, reticle %s\n", nfix,
               fn ? "ok" : "missing");
 }
