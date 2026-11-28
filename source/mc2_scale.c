@@ -35,8 +35,8 @@
 #include "util.h"
 
 /* The design space the engine's content is authored in. */
-#define SCALE_DESIGN_W 960   /* the stage the menus and the HUD are laid out for */
-#define SCALE_DESIGN_H 540
+#define SCALE_DESIGN_W 1024   /* the HUD data design space and the Flash stage */
+#define SCALE_DESIGN_H 600
 
 static GLuint s_prog, s_tex, s_fbo;
 static int s_ready, s_ok, s_suspended;
@@ -144,6 +144,17 @@ void mc2_scale_after_swap(void) {
 void mc2_scale_present(void) {
   if (!s_ok || s_suspended)
     return;
+  {
+    static unsigned n, logged;
+    n++;
+    if (n % 120 == 0 && logged < 10) {
+      logged++;
+      GLint eng = -1;
+      glGetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &eng);
+      debugPrintf("[scale] present %u: engine left %d bound (suspended %d)\n", n, (int)eng,
+                  s_suspended);
+    }
+  }
 
   /* Everything a draw needs, set here: the engine leaves colour writes and the
    * depth/stencil state wherever its last pass put them, and the first version
@@ -172,6 +183,25 @@ void mc2_scale_present(void) {
     debugPrintf("[scale] first frame from target, centre pixel %u %u %u %u\n", px[0], px[1],
                 px[2], px[3]);
   }
+  /* Every couple of seconds, read the middle of the target: it says whether
+   * the frame the engine drew is still there when the screen goes black. */
+  {
+    static unsigned probe;
+    static unsigned frame;
+    frame++;
+    if (frame % 120 == 0 && probe < 12) {
+      unsigned char px[4] = {0, 0, 0, 0};
+      GLint bound = -1;
+      glGetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &bound);
+      glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
+      glReadPixels(SCALE_DESIGN_W / 2, SCALE_DESIGN_H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      probe++;
+      debugPrintf("[scale] frame %u binding %d (target %u) centre %u %u %u %u\n", frame,
+                  (int)bound, (unsigned)s_fbo, px[0], px[1], px[2], px[3]);
+    }
+  }
+
   glViewport(0, 0, g_mc2_screen_w, g_mc2_screen_h);
   glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
   glClear(GL_COLOR_BUFFER_BIT);

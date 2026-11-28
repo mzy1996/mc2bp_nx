@@ -355,9 +355,12 @@ void port_gl_after_swap(uint32_t frame) {
 }
 
 void port_gl_before_swap(void) {
-  /* The 960x540 scale-up works for the first second and then goes black while
-   * the engine keeps drawing into the target at 60 fps: see source/mc2_scale.c
-   * for the whole trail. Off again until that is understood. */
+  /* Every attempt at lifting a 1024x600 frame to the window ends the same way:
+   * the engine draws into the target for the first frame and then stops, while
+   * it keeps running at 60 fps and leaves the target bound -- it has switched
+   * to a path this hook does not see (most likely its own FBO plus a
+   * glBlitFramebuffer, which is not wrapped). Off; the surface size is what
+   * plays, and the crosshair stays 160 px right of centre. */
   /* The offscreen-target scale-up is off: it works (the frame reaches the
    * screen) but the engine menu layer lays out for another stage size, so the
    * picture is magnified past the window, and it costs two thirds of the frame
@@ -384,17 +387,19 @@ static void wrap_glBindFramebuffer(unsigned target, unsigned fb) {
   /* The engine thinks it is drawing to the screen; it is drawing into the
    * scale-up pass target instead, so the picture can be lifted to the window
    * without copying a texture at swap time (which this driver ignores). */
+  static unsigned logged;
+  const unsigned asked = fb;
   {
     unsigned off = mc2_scale_target();
     if (off && fb == 0)
       fb = off;
   }
-  s_fbo = fb;
-  static unsigned logged;
-  if (fb != s_fbo && logged < 24) {
+  if (logged < 30) {
     logged++;
-    debugPrintf("[gl] bind framebuffer %u (was %u)\n", fb, s_fbo);
+    debugPrintf("[gl] bind framebuffer %u%s (was %u)\n", asked,
+                asked != fb ? " -> target" : "", s_fbo);
   }
+  s_fbo = fb;
   if (s_real_bindfb)
     s_real_bindfb(target, fb);
 }
