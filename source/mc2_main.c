@@ -529,6 +529,10 @@ void port_run(void) {
    * still comes out black. */
   /* The surface size: the engine draws straight to the window, which is the
    * layout its menu layer is happiest with. */
+  /* The design stage (960x540), not the window: the engine centres the
+   * crosshair at stageWidth/2 and scales the stage itself, so only a stage
+   * that matches the content puts it in the middle. mc2_scale.c lifts the
+   * result to the window. */
   g_mc2_hud_w = g_mc2_screen_w;
   g_mc2_hud_h = g_mc2_screen_h;
 

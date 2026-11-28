@@ -355,6 +355,9 @@ void port_gl_after_swap(uint32_t frame) {
 }
 
 void port_gl_before_swap(void) {
+  /* The 960x540 scale-up works for the first second and then goes black while
+   * the engine keeps drawing into the target at 60 fps: see source/mc2_scale.c
+   * for the whole trail. Off again until that is understood. */
   /* The offscreen-target scale-up is off: it works (the frame reaches the
    * screen) but the engine menu layer lays out for another stage size, so the
    * picture is magnified past the window, and it costs two thirds of the frame

@@ -35,8 +35,8 @@
 #include "util.h"
 
 /* The design space the engine's content is authored in. */
-#define SCALE_DESIGN_W 1024
-#define SCALE_DESIGN_H 600
+#define SCALE_DESIGN_W 960   /* the stage the menus and the HUD are laid out for */
+#define SCALE_DESIGN_H 540
 
 static GLuint s_prog, s_tex, s_fbo;
 static int s_ready, s_ok, s_suspended;
