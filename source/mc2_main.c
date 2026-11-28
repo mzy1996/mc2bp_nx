@@ -130,204 +130,96 @@ static void pick_data_dir(void) {
               port_apk_help());
 }
 
-/* ==================================================== build chooser (boot)
- * The forwarder starts this program directly, so this is the only place that
- * runs on every launch -- the launcher NRO is not in the path. The runtime
- * has already opened a text console by now (log_console_open) and it stays up
- * until the renderer takes the window, so the query can be drawn here.
+/* The APK is whichever the runtime finds first (the port's role table prefers
+ * "Modern Combat 2.apk"); there is no query at boot any more. */
+int port_after_apk_find(void) { return 0; }
+
+/* ------------------------------------------------------------ engine patch
+ * Applied between so_map_writable() and so_finalize(): the image is writable at
+ * its final addresses there, and read-only afterwards.
  *
- * Several APKs in the game folder: ask which one to run, and record it in
- * build.txt so the next launch starts from the same answer without asking
- * again (holding L on the query clears it).
+ * (a) The HUD rectangle constants: the engine keeps the HUD rectangle wider than
+ *     the screen, and the crosshair is placed at screenWidth/2 inside it, which
+ *     is what pushes it right.
+ * (b) The reticle's own ratios, forced to 1.0 as a second line of defence.
+ * (c) A logging hook on HUDControl::SetAbsolutePosition, to see which control is
+ *     handed the screen centre and what value it is given.
  */
-#define MC2_LIB_ENTRY "lib/armeabi-v7a/libsandstorm2.so"
-#define MC2_MAX_APKS 8
+__attribute__((unused, noinline)) static void mc2_hook_set_abs(void *self, const float *pos) {
+  static unsigned logged;
+  const float off_x = *(const float *)((const char *)self + 0xFC);
+  const float off_y = *(const float *)((const char *)self + 0x100);
+  float x = pos[0] - off_x;
+  const float y = pos[1] - off_y;
 
-typedef struct {
-  char name[256];
-  unsigned long lib;
-  const char *build;
-} Mc2Apk;
+  /* The crosshair is the control that is written every frame with the vertical
+   * centre and an x of screenWidth^2/2048 -- its layout multiplies the centre
+   * (screenWidth/2) by the HUD basis ratio (screenWidth/1024), so on a 1280-wide
+   * screen it lands at 800 instead of 640. Nothing else matches both of those,
+   * so it can be recognised by value and put back on the centre. */
 
-static int mc2_lib_probe(const RtZipEntry *e, void *ctx) {
-  if (!strcmp(e->name, MC2_LIB_ENTRY)) {
-    *(unsigned long *)ctx = e->size;
-    return 1;
+  const float w = (float)g_mc2_screen_w;
+  const float h = (float)g_mc2_screen_h;
+  int fixed = 0;
+  if (y == h / 2.0f && w > 0 && x == (w * w) / 2048.0f) {
+    x = w / 2.0f;
+    fixed = 1;
   }
-  return 0;
-}
 
-static const char *mc2_build_of(unsigned long lib) {
-  if (lib == MC2_LIB_SIZE_100)
-    return "1.0.0";
-  if (lib == MC2_LIB_SIZE_105)
-    return "1.0.5";
-  if (lib == MC2_LIB_SIZE_127)
-    return "1.1.5";
-  return "unknown";
-}
-
-static int mc2_scan_apks(Mc2Apk *out, int cap) {
-  DIR *d = opendir(dcr_game_root());
-  if (!d)
-    return 0;
-  int n = 0;
-  struct dirent *e;
-  while ((e = readdir(d)) && n < cap) {
-    size_t len = strlen(e->d_name);
-    if (len < 5 || strcasecmp(e->d_name + len - 4, ".apk"))
-      continue;
-    char path[DCR_PATH_MAX];
-    snprintf(path, sizeof path, "%s/%s", dcr_game_root(), e->d_name);
-    unsigned long lib = 0;
-    if (rt_zip_walk_path(path, mc2_lib_probe, &lib) != 0 || !lib)
-      continue;
-    snprintf(out[n].name, sizeof out[n].name, "%s", e->d_name);
-    out[n].lib = lib;
-    out[n].build = mc2_build_of(lib);
-    n++;
+  *(float *)((char *)self + 0xDC) = x;
+  *(float *)((char *)self + 0xE0) = y;
+  if (logged < 40) {
+    logged++;
+    const void *anim = *(const void *const *)((const char *)self + 24);
+    const int special = *(const int *)((const char *)self + 0x3c);
+    const int id = *(const int *)((const char *)self + 8);
+    debugPrintf("[hook] ctrl %p id %d anim %p pos (%.1f, %.1f)%s\n", self, id, anim, x, y,
+                fixed ? "  <- crosshair, recentred" : "");
+    (void)special;
   }
-  closedir(d);
-  return n;
 }
 
-static void mc2_save_choice(const char *name) {
-  char path[DCR_PATH_MAX];
-  snprintf(path, sizeof path, "%s/build.txt", dcr_game_root());
-  FILE *f = fopen(path, "wb");
-  if (!f)
-    return;
-  fprintf(f, "%s\n", name);
-  fclose(f);
-}
-
-/* 1 when build.txt named a file that exists: it is the one to run. */
-static int mc2_apply_choice(void) {
-  char path[DCR_PATH_MAX];
-  snprintf(path, sizeof path, "%s/build.txt", dcr_game_root());
-  FILE *f = fopen(path, "rb");
-  if (!f)
-    return 0;
-  char name[256];
-  int ok = fgets(name, sizeof name, f) != NULL;
-  fclose(f);
-  if (!ok)
-    return 0;
-  name[strcspn(name, "\r\n")] = 0;
-  if (!name[0])
-    return 0;
-  char full[DCR_PATH_MAX];
-  snprintf(full, sizeof full, "%s/%s", dcr_game_root(), name);
-  if (rt_file_size(full) <= 0) {
-    debugPrintf("[mc2] build.txt names %s, which is not there: asking again\n", name);
-    return 0;
-  }
-  dcr_set_apk_path(full);
-  debugPrintf("[mc2] the recorded build: %s\n", name);
-  return 1;
-}
-
-/* The query itself: D-pad to move, A to run, + to quit. Text, English. */
-static int mc2_choose(const Mc2Apk *apks, int n, int sel) {
-  static PadState pad;
-  static int ready;
-  if (!ready) {
-    rt_pad_setup(8, 1);
-    u64 mask = BITL(HidNpadIdType_Handheld);
-    for (int i = 0; i < 8; i++)
-      mask |= BITL((u32)i);
-    padInitializeWithMask(&pad, mask);
-    ready = 1;
-  }
-  printf("\x1b[2J\x1b[1;1H");
-  printf("Modern Combat 2 -- choose the build to run\n\n");
-  for (int i = 0; i < n; i++)
-    printf("   %s %-7s  %s\n", i == sel ? ">" : " ", apks[i].build, apks[i].name);
-  printf("\n   D-Pad: select    A: run    +: quit    L: forget this choice\n");
-  consoleUpdate(NULL);
-  for (;;) {
-    padUpdate(&pad);
-    u64 down = padGetButtonsDown(&pad);
-    if (down & HidNpadButton_Plus)
-      return -1;
-    if (down & HidNpadButton_A)
-      return sel;
-    if (down & HidNpadButton_L)
-      return -2;
-    if (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
-      sel = (sel + 1) % n;
-      return -3 - sel; /* redraw: encode the new selection */
+static void patch_reticle_scale(void) {
+  unsigned char *mem = (unsigned char *)g_mc2_mod.load_virtbase;
+  const size_t size = (size_t)g_mc2_mod.load_size;
+  unsigned nfix = 0;
+  for (size_t i = 0; i + 4 <= size; i += 4) {
+    float *f = (float *)(mem + i);
+    int *v = (int *)(mem + i);
+    if (*f == 1600.0f) {
+      *f = 1280.0f;
+      nfix++;
+    } else if (*f == 900.0f) {
+      *f = 720.0f;
+      nfix++;
+    } else if (*v == 1600) {
+      *v = 1280;
+      nfix++;
+    } else if (*v == 900) {
+      *v = 720;
+      nfix++;
     }
-    if (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
-      sel = (sel + n - 1) % n;
-      return -3 - sel;
-    }
-    svcSleepThread(16000000ULL);
   }
-}
 
-/* Called by the runtime right after it found the APKs: this decides which one
- * the engine loads, before anything is extracted from it. */
-int port_after_apk_find(void) {
-  static Mc2Apk apks[MC2_MAX_APKS];
-  int n = mc2_scan_apks(apks, MC2_MAX_APKS);
-
-  if (n <= 1) {
-    if (n == 1)
-      mc2_save_choice(apks[0].name); /* keep build.txt true when only one is left */
-    return 0;
+  void *fn = (void *)so_try_find_addr_rx(&g_mc2_mod, "_ZNK3Hud30GetAbsPixelsPositionForReticleEv");
+  if (fn) {
+    unsigned char *base = (unsigned char *)((uintptr_t)fn & ~(uintptr_t)1);
+    const uintptr_t lb = (uintptr_t)g_mc2_mod.load_base;
+    if ((uintptr_t)base >= lb && (uintptr_t)base < lb + g_mc2_mod.load_size)
+      base = (unsigned char *)((uintptr_t)g_mc2_mod.load_virtbase +
+                               ((uintptr_t)base - lb));
+    base[0x48 + 2] = 0x07;
+    base[0x5C + 2] = 0x07;
   }
-  if (mc2_apply_choice())
-    return 0; /* a previous answer stands: no query */
 
-  int sel = 0;
-  for (;;) {
-    int r = mc2_choose(apks, n, sel);
-    if (r == -2) { /* forget: ask again next launch, run the first one now */
-      char path[DCR_PATH_MAX];
-      snprintf(path, sizeof path, "%s/build.txt", dcr_game_root());
-      remove(path);
-      dcr_set_apk_path(NULL); /* the runtime re-finds on the next call */
-      printf("\n   Choice forgotten.\n");
-      consoleUpdate(NULL);
-      svcSleepThread(800000000ULL);
-      return 1; /* ask the runtime to look again, which picks the first */
-    }
-    if (r == -1) {
-      printf("\n   Quitting.\n");
-      consoleUpdate(NULL);
-      svcSleepThread(600000000ULL);
-      extern u32 __nx_applet_exit_mode;
-      __nx_applet_exit_mode = 1;
-      exit(0);
-    }
-    if (r >= 0) {
-      mc2_save_choice(apks[r].name);
-      char full[DCR_PATH_MAX];
-      snprintf(full, sizeof full, "%s/%s", dcr_game_root(), apks[r].name);
-      dcr_set_apk_path(full);
-      debugPrintf("[mc2] chosen at boot: %s (%s)\n", apks[r].name, apks[r].build);
-      printf("\n   Starting %s (%s)\n", apks[r].name, apks[r].build);
-      consoleUpdate(NULL);
-      svcSleepThread(600000000ULL);
-      return 0;
-    }
-    sel = -3 - r; /* redraw with the new selection */
-  }
+  debugPrintf("[patch] writable-phase patches: %u constants, reticle %s\n", nfix,
+              fn ? "ok" : "missing");
 }
 
 int port_load(const char *apk) {
   /* Whatever library an earlier run took out of a different APK goes first:
    * the setup below extracts the chosen APK's own copy, and a stale one would
    * be what gets loaded. */
-  {
-    char lib[DCR_PATH_MAX];
-    rt_root_path(lib, sizeof lib, MC2_LIB);
-    if (rt_file_size(lib) > 0) {
-      remove(lib);
-      debugPrintf("[mc2] removed the library from the previous run\n");
-    }
-  }
   dcr_setup_from_apk(apk);
 
   char path[DCR_PATH_MAX];
@@ -337,6 +229,10 @@ int port_load(const char *apk) {
   so_relocate(&g_mc2_mod);
   so_resolve(&g_mc2_mod, NULL, 0, 1);
   so_fix_kuser_helpers(&g_mc2_mod);
+  /* The image is writable at its final addresses between these two calls; after
+   * so_finalize the text and .rodata are read-only and every patch faults. */
+  so_map_writable(&g_mc2_mod);
+  patch_reticle_scale();
   so_finalize(&g_mc2_mod);
 
   unsigned long size = (unsigned long)rt_file_size(path);
@@ -350,6 +246,19 @@ int port_load(const char *apk) {
   return 0;
 }
 
+/* ---------------------------------------------------------- reticle patch
+ * Where the crosshair lands: Hud::GetAbsPixelsPositionForReticle turns the
+ * control's design position into pixels with two divisions,
+ *     x = elementWidth / screenWidth * designX
+ *     y = elementHeight / screenHeight * designY
+ * and that first ratio is what pushes it right: the engine keeps its HUD
+ * rectangle at 1600x900 while the screen is 1280x720, so the ratio is 1.25 and
+ * the crosshair (placed at screenWidth/2 = 640) is drawn at 800.
+ *
+ * Forcing each ratio to 1.0 -- dividing the element size by itself -- leaves
+ * the design position untouched, so the crosshair lands at the centre. Two
+ * halfwords, inside one function that nothing else uses.
+ */
 /* ---------------------------------------------------------------- symbols */
 typedef void (*fn_void)(void *, void *);
 typedef void (*fn_int)(void *, void *, int);
@@ -544,7 +453,6 @@ void port_run(void) {
    * decoder (on Android the platform MediaPlayer played it), so logo.mjpeg
    * built by tools/make_intro.py stands in for data/intro/logo.mp4. Skipped
    * when the file is not there, and skipped by any button. */
-  mc2_scale_init();
   mc2_intro_play();
   mc2_gl_set_interval(1);
 

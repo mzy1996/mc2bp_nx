@@ -151,8 +151,14 @@ void mc2_scale_present(void) {
       logged++;
       GLint eng = -1;
       glGetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &eng);
-      debugPrintf("[scale] present %u: engine left %d bound (suspended %d)\n", n, (int)eng,
-                  s_suspended);
+      {
+        extern unsigned g_draws, g_clears;
+        static unsigned pd, pc;
+        debugPrintf("[scale] present %u: bound %d, draws +%u clears +%u\n", n, (int)eng,
+                    g_draws - pd, g_clears - pc);
+        pd = g_draws;
+        pc = g_clears;
+      }
     }
   }
 

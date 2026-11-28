@@ -107,6 +107,7 @@ extern void glColorMask(unsigned char, unsigned char, unsigned char, unsigned ch
 extern void glDepthMask(unsigned char);
 extern void glReadPixels(int, int, int, int, unsigned, unsigned, void *);
 extern void glBindFramebuffer(unsigned, unsigned);
+extern void glBlitFramebuffer(int, int, int, int, int, int, int, int, unsigned, unsigned);
 extern void glGetProgramBinary(unsigned, int, int *, unsigned *, void *);
 extern void glProgramBinary(unsigned, unsigned, const void *, int);
 extern void glGenFramebuffers(GLsizei, GLuint *);
@@ -355,16 +356,7 @@ void port_gl_after_swap(uint32_t frame) {
 }
 
 void port_gl_before_swap(void) {
-  /* Every attempt at lifting a 1024x600 frame to the window ends the same way:
-   * the engine draws into the target for the first frame and then stops, while
-   * it keeps running at 60 fps and leaves the target bound -- it has switched
-   * to a path this hook does not see (most likely its own FBO plus a
-   * glBlitFramebuffer, which is not wrapped). Off; the surface size is what
-   * plays, and the crosshair stays 160 px right of centre. */
-  /* The offscreen-target scale-up is off: it works (the frame reaches the
-   * screen) but the engine menu layer lays out for another stage size, so the
-   * picture is magnified past the window, and it costs two thirds of the frame
-   * rate. See mc2_scale.c for the whole story. */
+  /* The offscreen scale-up is off; the game draws at the surface size. */
   static unsigned n;
   n++;
   if (n <= 6 || n % 600 == 0) {
@@ -382,6 +374,64 @@ void port_gl_before_swap(void) {
  * size. glBindFramebuffer is tracked so the two cases can be told apart. */
 static void (*s_real_bindfb)(unsigned, unsigned);
 static unsigned s_vp_fixed;
+
+/* The engine also reaches the screen through glBlitFramebuffer (it is an ES 3
+ * context, whatever the engine asked for), which never goes through
+ * glBindFramebuffer and so was never redirected: that is how its frames kept
+ * disappearing after the first one. A blit whose destination is the default
+ * framebuffer is sent to the scale-up target instead. */
+static void (*s_real_blit)(int, int, int, int, int, int, int, int, unsigned, unsigned);
+
+static void wrap_glBlitFramebuffer(int sx0, int sy0, int sx1, int sy1, int dx0, int dy0,
+                                   int dx1, int dy1, unsigned mask, unsigned filter) {
+  unsigned off = mc2_scale_target();
+  GLint bound = 0;
+  int redirected = 0;
+  if (off) {
+    glGetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &bound);
+    if (bound == 0) {
+      glBindFramebuffer(0x8D40 /* GL_FRAMEBUFFER */, off);
+      redirected = 1;
+    }
+  }
+  {
+    static unsigned logged;
+    if (logged < 12) {
+      logged++;
+      debugPrintf("[gl] blit %d,%d %dx%d -> %d,%d %dx%d%s\n", sx0, sy0, sx1 - sx0, sy1 - sy0,
+                  dx0, dy0, dx1 - dx0, dy1 - dy0, redirected ? " (to target)" : "");
+    }
+  }
+  if (s_real_blit)
+    s_real_blit(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+  if (redirected)
+    glBindFramebuffer(0x8D40, 0);
+}
+
+/* How much drawing the engine actually does: a count per frame says whether a
+ * black screen is a routing problem or the engine having stopped drawing. */
+unsigned g_draws, g_clears;
+static void (*s_real_drawarrays)(unsigned, int, int);
+static void (*s_real_drawelements)(unsigned, int, unsigned, const void *);
+static void (*s_real_clear)(unsigned);
+
+static void wrap_glDrawArrays(unsigned mode, int first, int count) {
+  g_draws++;
+  if (s_real_drawarrays)
+    s_real_drawarrays(mode, first, count);
+}
+
+static void wrap_glDrawElements(unsigned mode, int count, unsigned type, const void *idx) {
+  g_draws++;
+  if (s_real_drawelements)
+    s_real_drawelements(mode, count, type, idx);
+}
+
+static void wrap_glClear(unsigned mask) {
+  g_clears++;
+  if (s_real_clear)
+    s_real_clear(mask);
+}
 
 static void wrap_glBindFramebuffer(unsigned target, unsigned fb) {
   /* The engine thinks it is drawing to the screen; it is drawing into the
@@ -768,6 +818,7 @@ extern void glColorMask(unsigned char, unsigned char, unsigned char, unsigned ch
 extern void glDepthMask(unsigned char);
 extern void glReadPixels(int, int, int, int, unsigned, unsigned, void *);
 extern void glBindFramebuffer(unsigned, unsigned);
+extern void glBlitFramebuffer(int, int, int, int, int, int, int, int, unsigned, unsigned);
 extern void glGetProgramBinary(unsigned, int, int *, unsigned *, void *);
 extern void glProgramBinary(unsigned, unsigned, const void *, int);
 
@@ -776,6 +827,25 @@ uintptr_t port_gl_wrap(const char *name, uintptr_t real) {
     return 0;
   /* The engine unbinds with the OES name; the backend may not have it, so
    * fall back to the core function the alias table would have used. */
+  if (!strcmp(name, "glDrawArrays")) {
+    s_real_drawarrays = (void (*)(unsigned, int, int))real;
+    return real ? (uintptr_t)wrap_glDrawArrays : 0;
+  }
+  if (!strcmp(name, "glDrawElements")) {
+    s_real_drawelements = (void (*)(unsigned, int, unsigned, const void *))real;
+    return real ? (uintptr_t)wrap_glDrawElements : 0;
+  }
+  if (!strcmp(name, "glClear")) {
+    s_real_clear = (void (*)(unsigned))real;
+    return real ? (uintptr_t)wrap_glClear : 0;
+  }
+  if (!strcmp(name, "glBlitFramebuffer") || !strcmp(name, "glBlitFramebufferNV")) {
+    uintptr_t fn = real ? real : (uintptr_t)glBlitFramebuffer;
+    if (!fn)
+      return 0;
+    s_real_blit = (void (*)(int, int, int, int, int, int, int, int, unsigned, unsigned))fn;
+    return (uintptr_t)wrap_glBlitFramebuffer;
+  }
   if (!strcmp(name, "glBindFramebuffer") || !strcmp(name, "glBindFramebufferOES")) {
     uintptr_t fn = real ? real : (uintptr_t)glBindFramebuffer;
     if (!fn)

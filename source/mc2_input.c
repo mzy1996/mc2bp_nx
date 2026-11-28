@@ -336,7 +336,7 @@ static const TouchButton k_touch_buttons[] = {
     {HidNpadButton_ZL, 12, 990.0f, 566.0f, "iron_sight"},
     {HidNpadButton_A, 16, 33.0f, 572.0f, "crouch"},
     {HidNpadButton_L, 14, 762.0f, 489.0f, "Weapon0"},
-    {HidNpadButton_R, 15, 762.0f, 528.0f, "GrenadeThrowback"},
+    {HidNpadButton_R, 15, 972.0f, 342.0f, "GrenadeThrowback"},
     {HidNpadButton_B, 17, 762.0f, 489.0f, "Weapon1"},
 };
 #define NTOUCHBTN (sizeof k_touch_buttons / sizeof k_touch_buttons[0])
