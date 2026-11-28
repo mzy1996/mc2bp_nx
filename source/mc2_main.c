@@ -145,38 +145,129 @@ int port_after_apk_find(void) { return 0; }
  * (c) A logging hook on HUDControl::SetAbsolutePosition, to see which control is
  *     handed the screen centre and what value it is given.
  */
-__attribute__((unused, noinline)) static void mc2_hook_set_abs(void *self, const float *pos) {
-  static unsigned logged;
+/* Fix the HUD rectangle itself, at the moment it is being used.
+ *
+ * The offset comes from Hud::GetAbsPixelsPositionForReticle multiplying the
+ * design position by (HUD rectangle / screen). That function is inlined at every
+ * call site, so hooking the symbol does nothing. Its inputs, though, are data:
+ * the rectangle is 1600x900 on a 1280x720 screen -- screen * 1.25 -- and it is
+ * computed at run time, which is why scanning for the constants at load found
+ * nothing. The rectangle lives in the module's writable data, so the first time
+ * the crosshair is written (the rectangle certainly exists by then) it is
+ * searched for and brought down to the screen size. After that the ratio is
+ * 1.0, and the stored value, the draw and the aiming code all agree at 640.
+ */
+static int plausible(const void *p) {
+  const uintptr_t a = (uintptr_t)p;
+  return a > 0x1000 && !(a & 3) && a < 0x80000000u;
+}
+
+/* Walk the engine's own chain to the HUD rectangle and make it the screen size.
+ *
+ * Hud::GetAbsPixelsPositionForReticle multiplies the design position by
+ * (rectangle width / screen width). The rectangle is not a constant and not a
+ * (w,h) pair anywhere findable by scanning, but the engine reaches it through
+ * four pointers, and HUDControl keeps the engine at +0xD0:
+ *     engine +0x48 -> +0x10 -> +0xCC -> [-4]  = the rectangle object
+ * Its width is [obj+0x1C] - [obj+0x14] and height [obj+0x20] - [obj+0x18].
+ * Setting those spans to the screen size makes the ratio exactly 1.0, so the
+ * stored value, the draw and the aiming code all agree at the centre. */
+static void patch_hud_rect(void *self) {
+  static int done;
+  if (done)
+    return;
+  done = 1;
+  /* Which offset holds the engine: dump the control's words once. */
+  {
+    static int dumped;
+    if (!dumped) {
+      dumped = 1;
+      for (int off = 0; off <= 0x140; off += 4) {
+        unsigned v = *(const unsigned *)((const char *)self + off);
+        if (v > 0x1000 && !(v & 3))
+          debugPrintf("[aim] ctrl+0x%03x = 0x%08x\n", off, v);
+      }
+    }
+  }
+  void *engine = NULL;
+  for (int off = 0; off <= 0x140; off += 4) {
+    void *cand = *(void **)((char *)self + off);
+    if (plausible(cand) && cand != (void *)self) {
+      engine = cand;
+      break;
+    }
+  }
+  if (!plausible(engine)) {
+    debugPrintf("[aim] no engine pointer in the control\n");
+    return;
+  }
+  char *p = *(char **)((char *)engine + 72);
+  if (plausible(p))
+    p = *(char **)(p + 16);
+  else
+    p = NULL;
+  if (plausible(p))
+    p = *(char **)(p + 204);
+  else
+    p = NULL;
+  if (plausible(p))
+    p = *(char **)(p - 4);
+  else
+    p = NULL;
+  if (!plausible(p)) {
+    debugPrintf("[aim] rectangle chain broken\n");
+    return;
+  }
+  const float w = *(float *)(p + 0x1C) - *(float *)(p + 0x14);
+  const float h = *(float *)(p + 0x20) - *(float *)(p + 0x18);
+  debugPrintf("[aim] hud rectangle is %.1fx%.1f, screen %dx%d\n", w, h, g_mc2_screen_w,
+              g_mc2_screen_h);
+  if (w > 100.0f && w < 8000.0f && h > 100.0f && h < 8000.0f) {
+    *(float *)(p + 0x1C) = *(float *)(p + 0x14) + (float)g_mc2_screen_w;
+    *(float *)(p + 0x20) = *(float *)(p + 0x18) + (float)g_mc2_screen_h;
+    debugPrintf("[aim] hud rectangle set to the screen size\n");
+  }
+}
+
+/* HUDControl::SetAbsolutePosition, reimplemented: store pos - offset. The write
+ * is what says the HUD is live, so the rectangle is patched from here. */
+static void mc2_set_absolute(void *self, const float *pos) {
   const float off_x = *(const float *)((const char *)self + 0xFC);
   const float off_y = *(const float *)((const char *)self + 0x100);
-  float x = pos[0] - off_x;
-  const float y = pos[1] - off_y;
-
-  /* The crosshair is the control that is written every frame with the vertical
-   * centre and an x of screenWidth^2/2048 -- its layout multiplies the centre
-   * (screenWidth/2) by the HUD basis ratio (screenWidth/1024), so on a 1280-wide
-   * screen it lands at 800 instead of 640. Nothing else matches both of those,
-   * so it can be recognised by value and put back on the centre. */
-
   const float w = (float)g_mc2_screen_w;
   const float h = (float)g_mc2_screen_h;
-  int fixed = 0;
-  if (y == h / 2.0f && w > 0 && x == (w * w) / 2048.0f) {
-    x = w / 2.0f;
-    fixed = 1;
-  }
+  if (w > 0.0f && pos[1] == h / 2.0f && pos[0] == (w * w) / 2048.0f)
+    patch_hud_rect(self); /* the crosshair: the HUD is laid out by now */
+  *(float *)((char *)self + 0xDC) = pos[0] - off_x;
+  *(float *)((char *)self + 0xE0) = pos[1] - off_y;
+}
 
-  *(float *)((char *)self + 0xDC) = x;
-  *(float *)((char *)self + 0xE0) = y;
-  if (logged < 40) {
-    logged++;
-    const void *anim = *(const void *const *)((const char *)self + 24);
-    const int special = *(const int *)((const char *)self + 0x3c);
-    const int id = *(const int *)((const char *)self + 8);
-    debugPrintf("[hook] ctrl %p id %d anim %p pos (%.1f, %.1f)%s\n", self, id, anim, x, y,
-                fixed ? "  <- crosshair, recentred" : "");
-    (void)special;
+static void *final_addr(void *p) {
+  uintptr_t a = (uintptr_t)p & ~(uintptr_t)1;
+  const uintptr_t lb = (uintptr_t)g_mc2_mod.load_base;
+  const uintptr_t lv = (uintptr_t)g_mc2_mod.load_virtbase;
+  const uintptr_t n = g_mc2_mod.load_size;
+  if (!a)
+    return NULL;
+  if (a >= lv && a < lv + n)
+    return (void *)a;
+  if (a >= lb && a < lb + n)
+    a = lv + (a - lb);
+  return (void *)a;
+}
+
+static void install_render_hook(void) {
+  void *setabs = final_addr(
+      (void *)so_try_find_addr_rx(&g_mc2_mod, "_ZN10HUDControl19SetAbsolutePositionEN6glitch4core10position2dIfEE"));
+  if (!setabs) {
+    debugPrintf("[aim] SetAbsolutePosition not found\n");
+    return;
   }
+  uint16_t *stub = (uint16_t *)setabs;
+  stub[0] = 0xF8DF;
+  stub[1] = 0xF000;
+  *(uint32_t *)(stub + 2) = (uint32_t)(uintptr_t)mc2_set_absolute;
+  debugPrintf("[aim] HUD rectangle fix armed at %p\n", setabs);
 }
 
 static void patch_reticle_scale(void) {
@@ -212,6 +303,11 @@ static void patch_reticle_scale(void) {
     base[0x5C + 2] = 0x07;
   }
 
+  /* No crosshair patch: leaving the engine alone is the only state where the
+   * reticle and the bullet path agree (both are the same offset position).
+   * Every correction tried made the sprite look centred while the shots kept
+   * the old path, which is worse to play than a reticle that sits right of
+   * centre but hits what it covers. */
   debugPrintf("[patch] writable-phase patches: %u constants, reticle %s\n", nfix,
               fn ? "ok" : "missing");
 }
